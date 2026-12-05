@@ -31,8 +31,9 @@
     patches = [./tern/tern-kube-window-load.patch ./tern/tern-kube-native-views.patch];
   };
   labels = ["tern-pilot-daemon"];
-  # Window plugins that tern-settings-apply links from the store into Tern's plugin directory.
+  # Window plugins that tern-settings-apply links into Tern's plugin directory.
   windowPlugins = {
+    omp-status = "${home}/.config/home-manager/darwin/tern/omp-status";
     session-navigation = ./tern/session-navigation;
     tern-ui = "${home}/.config/home-manager/darwin/tern/tern-ui";
   };

@@ -132,6 +132,14 @@
         "~/.agents/team-skills"
       ];
     };
+
+    # `/fast` on by default: request the priority service tier for every model
+    # family, so fresh sessions start in fast mode rather than toggling it.
+    tier = {
+      openai = "priority";
+      anthropic = "priority";
+      google = "priority";
+    };
   };
 
   # Starting values only: fill keys missing from the live file.
@@ -170,6 +178,14 @@
     exec ${pkgs.bash}/bin/bash ${./merge-config.sh} "$@"
   '';
 
+  # Upstream removed these tests in 9dcf80fe but kept the provider. Restore
+  # the checks from its parent while we carry the native-auth patch.
+  agyTest = name: hash:
+    pkgs.fetchurl {
+      url = "https://raw.githubusercontent.com/can1357/oh-my-pi/4937a72f293b8989182933a6b7ada818ce94c749/packages/ai/test/${name}";
+      inherit hash;
+    };
+
   # Autoload the pinned completion without starting omp in every shell.
   ompZshCompletion = pkgs.runCommand "omp-zsh-completion" {} ''
     mkdir -p "$out/share/zsh/site-functions"
@@ -186,8 +202,10 @@ in {
       doCheck = true;
       checkPhase = ''
         runHook preCheck
-        bun test packages/ai/test/antigravity-cli-credentials.test.ts \
-          packages/ai/test/antigravity-cli-host.test.ts
+        cp ${agyTest "antigravity-cli-credentials.test.ts" "sha256-XXtCqpD2B3Z+EmPg7ofSSFl8of9qOMqC6fJWJADwd20="} packages/ai/test/antigravity-cli-credentials.test.ts
+        cp ${agyTest "antigravity-cli-host.test.ts" "sha256-OFMXPvdyTOGf7hYu6qBa5T1ZguBgydBj6Ei4Hza7Azw="} packages/ai/test/antigravity-cli-host.test.ts
+        bun test ./packages/ai/test/antigravity-cli-credentials.test.ts \
+          ./packages/ai/test/antigravity-cli-host.test.ts
         runHook postCheck
       '';
     });
