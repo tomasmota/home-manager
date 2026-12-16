@@ -214,6 +214,24 @@ export function check(line: string, cwd: string, on: boolean): Finding | undefin
   return asks.length > 0 ? { level: "ask", reason: asks.join("; ") } : undefined;
 }
 
+function escapeHtml(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+async function requestApproval(ui: ExtensionContext["ui"], reason: string, preview: string): Promise<boolean> {
+  const title = "Guard: allow this infrastructure change?";
+  if (!ui.formDialog) return ui.confirm(title, `${reason}\n\n${preview}`);
+
+  const answer = await ui.formDialog(`<form>
+    <h2>${title}</h2>
+    <p>${escapeHtml(reason)}</p>
+    <pre>${escapeHtml(preview)}</pre>
+    <label><input type="radio" name="decision" value="reject" checked> Reject</label>
+    <label><input type="radio" name="decision" value="approve"> Approve once</label>
+  </form>`);
+  return answer?.data.decision === "approve" && !answer.timedOut;
+}
+
 export default function guard(pi: ExtensionAPI): void {
   const show = (ctx: ExtensionContext) => ctx.ui.setStatus("guard", guardOn ? undefined : "guard off");
 
@@ -276,7 +294,7 @@ export default function guard(pi: ExtensionAPI): void {
     if (!ctx.hasUI || ctx.agent?.kind === "sub") {
       return { block: true, reason: `Guard: ${finding.reason}, which needs the user's approval and none is possible here. Ask the user.` };
     }
-    const approved = await ctx.ui.confirm("Guard: allow this infrastructure change?", `${finding.reason}\n\n${input.command}`.slice(0, 2000));
+    const approved = await requestApproval(ctx.ui, finding.reason, input.command);
     return approved ? undefined : { block: true, reason: "Guard: the user rejected this command." };
   });
 }

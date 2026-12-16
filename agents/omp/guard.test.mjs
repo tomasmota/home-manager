@@ -88,6 +88,26 @@ function host(entries = []) {
   return { handlers, command, context, entries, notices };
 }
 
+test("approval shows the whole command as text and requires an explicit one-time decision", async () => {
+  const { handlers, context } = host();
+  const command = `kubectl --context control delete pod foo # ${"x".repeat(2100)}\n# </pre><input> && tail`;
+  const call = { toolName: "bash", input: { command } };
+  let answer;
+  context.ui.formDialog = async html => {
+    assert.match(html, /<p>[^<]*control/i);
+    assert.ok(html.includes(`${"x".repeat(2100)}\n# &lt;/pre&gt;&lt;input&gt; &amp;&amp; tail</pre>`));
+    return answer;
+  };
+  for (answer of [undefined, { data: { decision: "reject" } }, { data: { decision: "approve" }, timedOut: true }]) {
+    assert.equal((await handlers.tool_call(call, context))?.block, true);
+  }
+  answer = { data: { decision: "approve" } };
+  assert.equal(await handlers.tool_call(call, context), undefined);
+  delete context.ui.formDialog;
+  context.ui.confirm = async (_, message) => message.endsWith(command);
+  assert.equal(await handlers.tool_call(call, context), undefined);
+});
+
 test("session choice persists on resume, new sessions reset, and children share the switch", async () => {
   const parent = host();
   await parent.handlers.session_start({}, parent.context);
