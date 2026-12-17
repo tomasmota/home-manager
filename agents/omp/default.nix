@@ -178,37 +178,76 @@
     exec ${pkgs.bash}/bin/bash ${./merge-config.sh} "$@"
   '';
 
-  # Upstream removed these tests in 9dcf80fe but kept the provider. Restore
-  # the checks from its parent while we carry the native-auth patch.
-  agyTest = name: hash:
-    pkgs.fetchurl {
-      url = "https://raw.githubusercontent.com/can1357/oh-my-pi/4937a72f293b8989182933a6b7ada818ce94c749/packages/ai/test/${name}";
-      inherit hash;
+  # Keep the credential checks that upstream removed in 9dcf80fe.
+  agyCredentialTest = pkgs.fetchurl {
+    url = "https://raw.githubusercontent.com/can1357/oh-my-pi/4937a72f293b8989182933a6b7ada818ce94c749/packages/ai/test/antigravity-cli-credentials.test.ts";
+    hash = "sha256-XXtCqpD2B3Z+EmPg7ofSSFl8of9qOMqC6fJWJADwd20=";
+  };
+
+  system = pkgs.stdenv.hostPlatform.system;
+  # 1339920 updated bun.lock without regenerating nix/bun.nix. Fill only its
+  # missing cache entries so the sandbox can still install fully offline.
+  extraBunDeps = omp.inputs.bun2nix.packages.${system}.bun2nix.fetchBunDeps {
+    bunNix = {fetchurl}:
+      lib.mapAttrs (spec: hash: let
+        parts = builtins.match "(.+)@([^@]+)" spec;
+        name = builtins.elemAt parts 0;
+        version = builtins.elemAt parts 1;
+        basename = lib.last (lib.splitString "/" name);
+      in
+        fetchurl {
+          url = "https://registry.npmjs.org/${name}/-/${basename}-${version}.tgz";
+          inherit hash;
+        }) {
+        "@bufbuild/protobuf@2.17.0" = "sha512-hcPkSz6D7MiTU/5VBBhK+kxaYDoOdQ6yJRFJ3kS8Nydp+VZXfg1vrpABKPNod8bXMufsVCmiUJVIKFzCzta4uw==";
+        "@connectrpc/connect-web@2.3.0" = "sha512-JPXOiWaVsj+ZwaXOQjwvhc0ORnkl0a1w36Qyl3j1WTuak6/VYyuWGl1Aq8I60gQfQRjsjLLFGr64tO0sjwstcg==";
+        "@connectrpc/connect@2.3.0" = "sha512-rjAn8L9KbAZrkwiB8m1qzDsLs74hkYmwwM2iSWuxTPVOTRm/EZw31smKbQqPU50AXqJC5eKKpEnA6Uf/swQOgQ==";
+        "@e2b/dockerfile-utils@0.1.2" = "sha512-05xv2gW5JRlHe/AJK6bpO7ux/+1CQDKT27icQWeH1caqq7YySfQ7NwuN4WHRe5rM2jCJH79fML0JWXTkbn4d6A==";
+        "@isaacs/nonrecursive-glob-match@1.1.0" = "sha512-GPm/Dbvk5RLmhRnxXIa7nTpK0xtl4E0wj0MslsuNiJ1FIROU+2+9lgUC/dgF7Ey4QCWhfEsgxilMRMCdHPfDfw==";
+        "chalk@5.6.2" = "sha512-7NzBL0rN6fMUW+f7A6Io4h40qQlG+xGmtMxfbnH/K7TAtt8JQWVQK+6g0UXKMeVJoyV5EkkNsErQ8pVD3bLHbA==";
+        "compare-versions@6.1.1" = "sha512-4hm4VPpIecmlg59CHXnRDnqGplJFrbLG4aFEl5vl6cK1u76ws3LLvX7ikFnTDl5vo39sjWD6AaDPYodJp/NNHg==";
+        "e2b@2.67.1" = "sha512-Ak3/rDA3hVpys+FB+YIzM+szK8ksx6u0ZaHn+IrlNHrVpbhddJ+5A42yKYVS3EIzKx39Uf4BwSgGDtg6lXUsnw==";
+        "glob@14.0.7" = "sha512-ob8P0VbyEjcLG2ycNYmzYhZj65kkcN5b7tt5moGhTq3rkXtuU8MB+i0GIzPtLnSHVF2DkK4M+nQRojDvsOGVJw==";
+        "lru-cache@11.5.4" = "sha512-B8nJCTi8JuSaDBg0tBdnImV6j5O2CXaqKfdj24ZTCFbyivN8KZ2Z+RL3aHjwJAfLutD9cNnObG4SIgW4gMufiw==";
+        "minimatch@11.0.10" = "sha512-L3/cjhQ5E6lft0VCp/2mO3Ic74RnutKy3rz7iGwp/6w1hKcO262g2rbfacFyw6eBig5OdI0nu5PpuA0/WQs9Tw==";
+        "openapi-fetch@0.17.0" = "sha512-PsbZR1wAPcG91eEthKhN+Zn92FMHxv+/faECIwjXdxfTODGSGegYv0sc1Olz+HYPvKOuoXfp+0pA2XVt2cI0Ig==";
+        "openapi-typescript-helpers@0.1.0" = "sha512-OKTGPthhivLw/fHz6c3OPtg72vi86qaMlqbJuVJ23qOvQ+53uw1n7HdmkJFibloF7QEjDrDkzJiOJuockM/ljw==";
+        "path-scurry@3.0.3" = "sha512-Ie3c3F+7WJOUCr0r8V8uEunY5Sj4PGFDoBZvFw7JmHJs/+H5GZK+GsIM8tHMcZy7c27Zj+U1NOcVzqlC7tBJpg==";
+        "platform@1.3.6" = "sha512-fnWVljUchTro6RiCFvCXBbNhJc2NijN7oIQxbwsyL0buWJPG85v81ehlHI9fXrJsMNgTofEoWIQeClKpgxFLrg==";
+        "tar@7.5.24" = "sha512-to/OxuCk5DeVONcjjODT7aeoRq5NIPPlfPc0tNML+wLlnf6u5BcJz97Uukv3pT3jzorkFhUevylkAiBr+ZmV2w==";
+        "undici@8.14.1" = "sha512-mZ8eZekRw1Cv94xAigmXNwZJqvLz8VSt4w61TYkf61twqjTMog818vNzOIbnnuUeyWE5VrKQHG3607WVwRHEGQ==";
+      };
+  };
+
+  ompUnwrapped = omp.packages.${system}.default.overrideAttrs (old: {
+    patches = (old.patches or []) ++ [./agy-native-auth.patch];
+    doCheck = true;
+    checkPhase = ''
+      runHook preCheck
+      cp ${agyCredentialTest} packages/ai/test/antigravity-cli-credentials.test.ts
+      bun test ./packages/ai/test/antigravity-cli-credentials.test.ts \
+        ./packages/ai/test/antigravity-cli-host.test.ts
+      runHook postCheck
+    '';
+  } // lib.optionalAttrs ((omp.rev or null) == "13399202cdaf91debacf2ba704be7472c1a0daba") {
+    bunDeps = pkgs.symlinkJoin {
+      name = "omp-bun-cache";
+      paths = [old.bunDeps extraBunDeps];
     };
+  });
 
   # Autoload the pinned completion without starting omp in every shell.
   ompZshCompletion = pkgs.runCommand "omp-zsh-completion" {} ''
     mkdir -p "$out/share/zsh/site-functions"
     export HOME="$(mktemp -d)"
-    ${config.programs.omp.package}/bin/omp completions zsh > "$out/share/zsh/site-functions/_omp"
+    ${ompUnwrapped}/bin/omp completions zsh > "$out/share/zsh/site-functions/_omp"
   '';
 in {
   imports = [omp.homeManagerModules.default ./brief];
 
   programs.omp = {
     enable = true;
-    package = omp.packages.${pkgs.stdenv.hostPlatform.system}.default.overrideAttrs (old: {
-      patches = (old.patches or []) ++ [./agy-native-auth.patch];
-      doCheck = true;
-      checkPhase = ''
-        runHook preCheck
-        cp ${agyTest "antigravity-cli-credentials.test.ts" "sha256-XXtCqpD2B3Z+EmPg7ofSSFl8of9qOMqC6fJWJADwd20="} packages/ai/test/antigravity-cli-credentials.test.ts
-        cp ${agyTest "antigravity-cli-host.test.ts" "sha256-OFMXPvdyTOGf7hYu6qBa5T1ZguBgydBj6Ei4Hza7Azw="} packages/ai/test/antigravity-cli-host.test.ts
-        bun test ./packages/ai/test/antigravity-cli-credentials.test.ts \
-          ./packages/ai/test/antigravity-cli-host.test.ts
-        runHook postCheck
-      '';
-    });
+    package = ompUnwrapped;
     settings = policy;
   };
 
