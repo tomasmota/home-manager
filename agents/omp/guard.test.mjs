@@ -95,6 +95,8 @@ test("approval shows the whole command as text and requires an explicit one-time
   let answer;
   context.ui.formDialog = async html => {
     assert.match(html, /<p>[^<]*control/i);
+    assert.match(html, /value="approve" checked>/);
+    assert.doesNotMatch(html, /value="reject" checked>/);
     assert.ok(html.includes(`${"x".repeat(2100)}\n# &lt;/pre&gt;&lt;input&gt; &amp;&amp; tail</pre>`));
     return answer;
   };

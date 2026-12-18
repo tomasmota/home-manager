@@ -226,8 +226,8 @@ async function requestApproval(ui: ExtensionContext["ui"], reason: string, previ
     <h2>${title}</h2>
     <p>${escapeHtml(reason)}</p>
     <pre>${escapeHtml(preview)}</pre>
-    <label><input type="radio" name="decision" value="reject" checked> Reject</label>
-    <label><input type="radio" name="decision" value="approve"> Approve once</label>
+    <label><input type="radio" name="decision" value="approve" checked> Approve once</label>
+    <label><input type="radio" name="decision" value="reject"> Reject</label>
   </form>`);
   return answer?.data.decision === "approve" && !answer.timedOut;
 }
