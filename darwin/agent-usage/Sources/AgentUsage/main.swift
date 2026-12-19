@@ -487,17 +487,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDeleg
     private func update() {
         guard let button = statusItem.button else { return }
         button.contentTintColor = nil
-        if let work = store.accounts.first(where: \.isWork), let weekly = work.limit(codexWeeklyId), let hourly = work.limit(codexFiveHourId) {
-            let week = remainingPercent(weekly)
-            let hour = remainingPercent(hourly)
-            button.title = week == 0 ? "⌛ 0%" : (hour == 0 ? "\(week) · 0⌛" : "\(week) · \(hour)")
-            let drained = week == 0 || hour == 0
+        if let usage = store.accounts.first(where: \.isWork)?.menuUsage {
             // Only override the color when drained; otherwise the status bar renders the
             // title like any other menu extra (correct over light or dark wallpapers).
             var attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)]
-            if drained { attributes[.foregroundColor] = NSColor.systemRed }
-            button.attributedTitle = NSAttributedString(string: button.title, attributes: attributes)
-            button.toolTip = "Work Codex · \(week)% weekly left · \(hour)% 5-hour left"
+            if usage.drained { attributes[.foregroundColor] = NSColor.systemRed }
+            button.attributedTitle = NSAttributedString(string: usage.title, attributes: attributes)
+            button.toolTip = usage.toolTip
         } else {
             button.title = store.error != nil ? "— !" : "— · —"
             button.toolTip = store.error ?? (store.refreshing ? "Loading usage…" : "No work Codex account")

@@ -73,9 +73,7 @@ func productName(_ provider: String) -> String {
 }
 
 /// ChatGPT workspace plans; the first Codex account on one drives the menu bar title.
-let workPlanTypes: Set<String> = ["team", "business", "enterprise", "edu", "education"]
-let codexWeeklyId = "openai-codex:secondary"
-let codexFiveHourId = "openai-codex:primary"
+let workPlanTypes: Set<String> = ["team", "business", "self_serve_business_prolite", "enterprise", "edu", "education"]
 
 struct Account {
     let report: UsageReport
@@ -99,7 +97,29 @@ struct Account {
         return "\(plan.prefix(1).uppercased())\(plan.dropFirst())"
     }
 
-    func limit(_ id: String) -> UsageLimit? { report.limits.first { $0.id == id } }
+    var menuUsage: (title: String, toolTip: String, drained: Bool)? {
+        // Weekly-only plans put the week in the primary slot, not the secondary.
+        func remaining(hours: Int, legacyID: String) -> Int? {
+            report.limits.first {
+                if let duration = $0.window?.durationMs {
+                    return duration == Double(hours * 3_600_000)
+                }
+                return $0.id == legacyID
+            }.map(remainingPercent)
+        }
+
+        let week = remaining(hours: 168, legacyID: "openai-codex:secondary")
+        let hour = remaining(hours: 5, legacyID: "openai-codex:primary")
+        var tip = "Work Codex"
+        if let week { tip += " · \(week)% weekly left" }
+        if let hour { tip += " · \(hour)% 5-hour left" }
+        if week == 0 { return ("⌛ 0%", tip, true) }
+        if let week, let hour {
+            return (hour == 0 ? "\(week) · 0⌛" : "\(week) · \(hour)", tip, hour == 0)
+        }
+        guard let only = week ?? hour else { return nil }
+        return (only == 0 ? "⌛ 0%" : "\(only)%", tip, only == 0)
+    }
 }
 
 // MARK: - Limit notifications
