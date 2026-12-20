@@ -1,11 +1,11 @@
 ---
 name: long-running
 description: >
-  Maintain an ongoing topic or area of work with file-backed context, decisions,
-  and next actions across conversations. Use for /long-running, setting up a
-  revisitable topic assistant, returning to such a workspace, or maintaining its
-  state during work. Not for merely running a long command, autonomous task
-  loops, one-off questions, or handing a finite task to a successor.
+  Establish or resume a file-backed topic workspace across conversations
+  (/long-running or a revisitable topic assistant). Load once per fresh or
+  restored context, not on follow-ups while the protocol remains in context.
+  Not for long commands, autonomous loops, one-off questions, or handing a
+  finite task to a successor.
 metadata:
   runtime: omp
 ---
@@ -29,8 +29,8 @@ individual requests still have bounded scope.
    follow its pointers to relevant decisions, sources, and supporting notes.
    Resolve paths from the topic root, not a subdirectory's cwd. Existing file
    formats, ownership, update commands, and user constraints win over defaults.
-3. On resume, a fresh session, or after context loss/compaction, restore from
-   these files again. During uninterrupted work, reuse what you have read;
+3. Restore state from these files on resume or context loss. Reuse this protocol
+   until lost (e.g. after compaction or reset). Refresh changed state independently;
    reread before editing when another session or worker may have changed it.
    Files describe the last recorded state, not proof that external facts remain
    current. Date time-sensitive claims and verify those needed for this request.
@@ -96,8 +96,9 @@ When establishing an omp topic workspace, add a small topic-local
 `.omp/RULES.md` (or merge into its existing rule) that:
 
 - identifies the topic root and context entrypoint;
-- requires reading `skill://long-running` and canonical state before substantive
-  topic work on a new/resumed/reset context;
+- requires loading `skill://long-running` once per fresh or restored context
+  before substantive work, reusing it on follow-ups until lost;
+- restores canonical state on entry and refreshes changed files independently;
 - requires proactive local updates before concluding relevant exchanges;
 - preserves brief ownership, external-action approvals, and one shared-state
   writer. Qualify subagent behavior as below.

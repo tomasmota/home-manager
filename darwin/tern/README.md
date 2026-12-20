@@ -121,9 +121,9 @@ launchd from killing the remaining process group on exit but does not
 guarantee uninterrupted panes.
 
 Exact settings (throttles, umask 077, environment) are in
-[`tern.nix`](../tern.nix). The daemon silently sources the repository's
-gitignored `secrets.env` for the existing omp environment; a failed load stops
-startup. Do not inspect or copy that file into reports.
+[`tern.nix`](../tern.nix). The daemon silently sources `~/.config/private/secrets.env`
+for omp if present; a failed load stops startup. Do not inspect or copy that
+file into reports.
 
 The app also registers `so.stencil.tern.daemon`. Full pilot activation disables
 and unloads that bundled service and configures the Nix daemon job. An

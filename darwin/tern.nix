@@ -173,9 +173,9 @@
     while /usr/sbin/lsof -t -- "$socket" >/dev/null 2>&1; do
       /bin/sleep 30
     done
-    if [ -f "${home}/.config/home-manager/secrets.env" ]; then
+    if [ -f "${environment.XDG_CONFIG_HOME}/private/secrets.env" ]; then
       set -a
-      if ! . "${home}/.config/home-manager/secrets.env" >/dev/null 2>&1; then
+      if ! . "${environment.XDG_CONFIG_HOME}/private/secrets.env" >/dev/null 2>&1; then
         echo "tern: failed to load secrets.env; refusing a partial omp environment" >&2
         exit 1
       fi

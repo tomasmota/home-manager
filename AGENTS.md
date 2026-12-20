@@ -24,7 +24,7 @@
 - `nvim/`: Neovim config (lazy.nvim, plugin specs under `nvim/lua/plugins`, core config under `nvim/lua/config`).
 - `agents.nix`, `agents/**`: locally owned shared instructions, public skills and native omp configuration, installed into `~/.agents/` and `~/.omp/agent/` on the Mac. Edit these files directly.
 - OpenChamber is used through the homelab web UI. Do not install local OpenCode, OpenChamber servers, the desktop bundle or subscription gateways.
-- `secrets.env`: local secrets file at repo root, intentionally gitignored.
+- `~/.config/private/secrets.env`: optional local secrets for zsh and Tern. Keep it outside the checkout.
 
 ## Configuration Composition Notes
 - `home.nix` uses an out-of-store symlink for `nvim`; `agents.nix` links shared instructions and skills from this checkout into `~/.agents/`.

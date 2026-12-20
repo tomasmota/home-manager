@@ -72,8 +72,8 @@ For a complete maintenance pass, follow [UPDATES.md](UPDATES.md), including non-
 
 ## Local secrets
 
-- Put local secrets in `secrets.env` at repo root.
-- `shell/zsh.nix` sources this file if it exists.
+- Keep local secrets outside the checkout in `~/.config/private/secrets.env`.
+- Zsh and the managed Tern daemon source this file if it exists.
 - Never commit credentials.
 
 ## Oh My Pi (omp)

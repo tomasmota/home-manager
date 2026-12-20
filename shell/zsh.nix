@@ -85,8 +85,8 @@
             fd --type d --hidden --follow --exclude ".git" . "$1"
           }
 
-          if [[ -f "${config.xdg.configHome}/home-manager/secrets.env" ]]; then
-            source ${config.xdg.configHome}/home-manager/secrets.env
+          if [[ -f "${config.xdg.configHome}/private/secrets.env" ]]; then
+            source "${config.xdg.configHome}/private/secrets.env"
           fi
 
           if [[ -f "${config.xdg.configHome}/home-manager/shell/local.zsh" ]]; then

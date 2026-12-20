@@ -1,11 +1,10 @@
 ---
 name: handoff-custom
 description: >
-  Hand off work from omp running inside the tern terminal to a fresh omp session
-  in a new tern pane, or start a focused investigation there with an explicitly
-  requested model and thinking level. Use for "handoff to a new agent to continue
-  the work", "create a new GPT 6.1 Sol High session to investigate X", or requests
-  to write a handoff document. Launching works only for omp inside tern.
+  Hand off work to another omp agent, start a fresh omp session for a focused
+  investigation with the requested model and thinking level, or write a handoff
+  document for an omp successor without launching it. Launches require omp
+  inside tern. Not for teammate handoffs, Slack messages, or portable notes.
 license: MIT
 metadata:
   runtime: omp
@@ -15,9 +14,8 @@ metadata:
 
 Transfer durable task state through a self-contained document, not conversation
 history. The successor has no access to your eval kernel, tool handles or memory.
-This skill is only for omp running inside the tern terminal: it starts a fresh
-interactive omp in a new tern pane beside yours. It does not create a `task`
-subagent, resume a conversation or fork the outgoing session.
+Launch only on request, from omp inside tern. A launch starts a fresh interactive
+omp in a new tern pane, not a `task` subagent, resumed conversation or fork.
 
 ## Request and ownership
 
@@ -31,8 +29,8 @@ subagent, resume a conversation or fork the outgoing session.
   Its mission is X, not every unfinished task in the parent. State which session
   owns which scope. Default an investigation to read-only unless the user asked
   it to implement a change; never have both sessions edit the same files.
-- **Document only**: "create/write/update a handoff document". Save the document;
-  do not run the launcher or open a tern pane. Report its path and this
+- **Document only**: "write a handoff document for the next omp agent". Save
+  it without launching or opening a pane. Report its path and this
   ready-to-paste prompt: `Taking over after a handoff. Read <path> and follow it.`
 - A follow-up such as "and investigate X" takes priority over the old next steps.
   Record it verbatim, with the context needed to understand references like X.

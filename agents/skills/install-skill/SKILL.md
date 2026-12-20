@@ -90,8 +90,8 @@ Use `uvx`, not pip, pipx or system Python package installation:
 uvx --from skills-ref agentskills validate <destination>/
 ```
 
-Load the `use-uvx` skill if needed. Fix reported errors before delivery. If this
-validator is unavailable, state that and at minimum inspect the opening YAML
+Fix reported errors before delivery. If the validator is unavailable, state
+that and at minimum inspect the opening YAML
 frontmatter, matching name, `SKILL.md` location and referenced resource paths.
 Do not claim validation that was not exercised.
 
