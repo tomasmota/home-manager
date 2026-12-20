@@ -7,7 +7,7 @@
 - omp automatically loads the current project's `.envrc` before starting agents. The bash tool and eval's JS kernel inherit that environment; do not assume `direnv` is absent merely because commands run in a non-interactive shell.
 - Local secrets live in the gitignored `~/.config/home-manager/secrets.env`, sourced by zsh. Never print, copy or commit credentials.
 - The bash tool and eval's JS kernel inherit the full environment; eval's Python kernel only gets allowlisted variables plus the `PI_*`, `XDG_*` and `LC_*` prefixes. `secrets.env` mirrors secrets that Python cells need as `PI_<NAME>` (for example `PI_NETBIRD_API_TOKEN`); use the mirror rather than assuming the plain name exists.
-- On this Mac, use my **Work** profile in **Vivaldi** by default for interactive browsing. Verify the profile before using a signed-in session. If you can’t access it, tell me rather than silently switching to another profile, browser, or automation session.
+- On this Mac, default to **Vivaldi Work** for interactive browsing. Follow `skill://vivaldi-work` to verify and pin the profile before using a signed-in session; prefer the exact authorized tab. If verification or attachment fails, tell me rather than silently switching profiles, browsers, or automation sessions.
 
 # Skills
 - Skills that must stay private to this machine go in `~/.agents/local-skills/`; team skills live in `~/.agents/team-skills/` (a team repo checkout). Never put either in a public repo.
