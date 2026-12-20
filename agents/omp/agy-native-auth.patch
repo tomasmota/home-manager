@@ -1,76 +1,167 @@
 --- a/packages/ai/src/providers/antigravity-cli.ts
 +++ b/packages/ai/src/providers/antigravity-cli.ts
-@@ -4,2 +4,2 @@
+@@ -1,13 +1,15 @@
+ /**
+  * Antigravity CLI provider: one stateful ACP conversation spans multiple omp
+  * stream calls. An MCP request parks at each tool boundary until the next
 - * stream call supplies its result. Authentication is staged into an isolated
 - * agy credential directory; inference always runs through the official CLI.
 + * stream call supplies its result. Exported OAuth grants are staged into an
 + * isolated credential directory; keyless mode uses agy's native local login.
-@@ -7,2 +7,4 @@
--import * as path from "node:path";
--import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+  */
 +import * as fs from "node:fs/promises";
-+import * as path from "node:path";
-+import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+ import * as path from "node:path";
+ import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
+ import { logger } from "@oh-my-pi/pi-utils";
+ import * as AIError from "../error";
 +import { NO_AUTH_SENTINEL } from "../auth-retry";
-@@ -81,4 +83,6 @@
--	if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
--	const account = agyCredentialKey(options.apiKey);
--	const directory = path.join(agyGeminiDir(), account);
+ import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
+ import { AssistantMessageEventStream } from "../utils/event-stream";
+ import { agyGeminiDir } from "./antigravity-cli/binary";
+@@ -83,14 +85,18 @@
+ 	sweepConversations(root).catch(error =>
+ 		logger.debug("Antigravity CLI conversation sweep failed", { error: String(error) }),
+ 	);
+-	const directory = path.join(root, agyCredentialKey(options.apiKey));
 -	await stageAgyCredentials(options.apiKey, directory);
-+	if (!options.apiKey) throw new Error("Antigravity CLI requires sign-in. Run /login antigravity-cli.");
 +	const nativeAuth = options.apiKey === NO_AUTH_SENTINEL;
 +	const account = nativeAuth ? "native" : agyCredentialKey(options.apiKey);
-+	const directory = path.join(agyGeminiDir(), account);
++	const directory = path.join(root, account);
 +	if (nativeAuth) await fs.mkdir(directory, { recursive: true, mode: 0o700 });
 +	else await stageAgyCredentials(options.apiKey, directory);
-@@ -89,1 +93,1 @@
+ 	const stepOptions = {
+ 		geminiDir: directory,
+ 		cwd: options.cwd,
+ 		reasoning: options.reasoning,
+ 		signal: options.signal,
 -		credentialVersion: agyCredentialVersion(options.apiKey),
 +		credentialVersion: nativeAuth ? undefined : agyCredentialVersion(options.apiKey),
-@@ -96,1 +100,1 @@
--		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
-+		const host = existing instanceof AgyHost ? existing : new AgyHost(directory, { nativeAuth });
-@@ -129,1 +133,1 @@
--	const host = retained?.host ?? new AgyHost(directory);
-+	const host = retained?.host ?? new AgyHost(directory, { nativeAuth });
++		nativeAuth,
+ 	};
+ 	const sessions = options.providerSessionState;
+ 	const key = sessionKey(options.sessionId ?? "default");
 --- a/packages/ai/src/providers/antigravity-cli/host.ts
 +++ b/packages/ai/src/providers/antigravity-cli/host.ts
-@@ -105,1 +105,3 @@
--	geminiDir: string;
-+	geminiDir: string;
+@@ -84,6 +84,8 @@
+ 	signal?: AbortSignal;
+ 	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
+ 	credentialVersion?: string;
 +	/** Use agy's local Keychain/profile instead of an imported OAuth file. */
 +	nativeAuth?: boolean;
-@@ -122,1 +124,2 @@
--export interface AgyHostOptions {
-+export interface AgyHostOptions {
+ }
+ 
+ /** ACP operations required by the host; injectable without module or environment mutation. */
+@@ -109,6 +111,8 @@
+ /** Arguments for the production transport or an isolated test transport. */
+ export interface AgyTransportOptions {
+ 	geminiDir: string;
++	/** Use agy's local Keychain/profile instead of an imported OAuth file. */
 +	nativeAuth?: boolean;
-@@ -220,1 +223,2 @@
--		this.#options = {
-+		this.#options = {
-+			nativeAuth: options.nativeAuth ?? false,
-@@ -476,1 +480,2 @@
--			geminiDir: this.#geminiDir,
-+			geminiDir: this.#geminiDir,
-+			nativeAuth: this.#options.nativeAuth,
-@@ -1002,1 +1007,2 @@
--			geminiDir: options.geminiDir,
-+			geminiDir: options.geminiDir,
+ 	cwd: string;
+ 	tools: readonly McpToolDefinition[];
+ 	signal: AbortSignal;
+@@ -140,6 +144,7 @@
+ 	token: object;
+ 	toolsKey: string;
+ 	credentialVersion?: string;
++	nativeAuth: boolean;
+ 	tools: ReadonlyMap<string, McpToolDefinition>;
+ 	cwd: string;
+ 	onClosed(): void;
+@@ -294,7 +299,8 @@
+ 			const systemKey = system;
+ 			const agy = this.#process;
+ 			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
+-			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
++			const nativeAuth = options.nativeAuth === true;
++			const credentialChanged = agy?.credentialVersion !== options.credentialVersion || agy?.nativeAuth !== nativeAuth;
+ 			const reattached = !this.#ledger && this.#reattach(context.messages);
+ 			let plan = planTurn(context.messages, this.#ledger);
+ 			if (reattached && plan.kind === "resume") {
+@@ -326,7 +332,7 @@
+ 					this.#detach(pending);
+ 					if (pending.drain) await this.#setup(pending.drain);
+ 				}
+-				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
++				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion, nativeAuth);
+ 			}
+ 			let loadId: string | undefined;
+ 			if (plan.kind === "resume") {
+@@ -351,7 +357,7 @@
+ 					if (step.controller.signal.aborted) throw error;
+ 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
+ 					this.#stopProcess();
+-					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
++					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion, nativeAuth);
+ 					plan = { kind: "fresh", replay: [...context.messages] };
+ 				}
+ 			}
+@@ -482,6 +488,7 @@
+ 		cwd: string,
+ 		step: ActiveStep,
+ 		credentialVersion: string | undefined,
++		nativeAuth: boolean,
+ 	): Promise<void> {
+ 		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
+ 		const ledger = this.#ledger;
+@@ -493,6 +500,7 @@
+ 		const token = {};
+ 		const starting = this.#options.startTransport({
+ 			geminiDir: this.#geminiDir,
++			nativeAuth,
+ 			cwd,
+ 			tools,
+ 			signal: step.controller.signal,
+@@ -527,6 +535,7 @@
+ 			token,
+ 			toolsKey,
+ 			credentialVersion,
++			nativeAuth,
+ 			tools: new Map(tools.map(tool => [tool.name, tool])),
+ 			cwd,
+ 			onClosed: () => {
+@@ -1125,6 +1134,7 @@
+ 			binary,
+ 			agent: AGENT_NAME,
+ 			geminiDir: options.geminiDir,
 +			nativeAuth: options.nativeAuth,
+ 			cwd: options.cwd,
+ 			args: ["--ide-mcp-port", String(bridge.port)],
+ 			onUpdate: options.onUpdate,
 --- a/packages/ai/src/providers/antigravity-cli/acp.ts
 +++ b/packages/ai/src/providers/antigravity-cli/acp.ts
-@@ -34,1 +34,3 @@
--	geminiDir: string;
-+	geminiDir: string;
+@@ -32,6 +32,8 @@
+ 	/** Agent definition under `<geminiDir>/config/agents` (see {@link writeAgentDefinition}). */
+ 	agent: string;
+ 	geminiDir: string;
 +	/** Use agy's local Keychain/profile instead of an imported OAuth file. */
 +	nativeAuth?: boolean;
-@@ -49,2 +51,2 @@
+ 	cwd: string;
+ 	/** Flags after the launch's own, such as the chat host's `--ide-mcp-port`. */
+ 	args?: readonly string[];
+@@ -46,9 +48,9 @@
+ }
+ 
+ /**
 - * Spawn `agy acp` on file-based credentials with self-update off. Every tool
 - * runs without asking (`--dangerously-skip-permissions`), so a permission
+- * request that still arrives is cancelled.
 + * Spawn `agy acp` with self-update off. File credentials are the default.
-+ * Every tool runs without asking (`--dangerously-skip-permissions`), so a permission
-@@ -70,1 +72,5 @@
++ * Every tool runs without asking (`--dangerously-skip-permissions`), so a
++ * permission request that still arrives is cancelled.
+  */
+ export function spawnAgyAcp(launch: AgyAcpLaunch): AgyAcpProcess {
+ 	const child = Bun.spawn(
+@@ -67,7 +69,11 @@
+ 			stdin: "pipe",
+ 			stdout: "pipe",
+ 			stderr: "ignore",
 -			env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
 +			env: {
 +				...Bun.env,
 +				...(launch.nativeAuth ? { SSH_TTY: "" } : agyCredentialEnv()),
 +				AGY_CLI_DISABLE_AUTO_UPDATE: "1",
 +			},
+ 		},
+ 	);
+ 	let closed = false;
