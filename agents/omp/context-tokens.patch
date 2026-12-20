@@ -1,0 +1,16 @@
+--- a/packages/coding-agent/src/ui/status/composer-facts.tsx
++++ b/packages/coding-agent/src/ui/status/composer-facts.tsx
+@@ -288,5 +288,5 @@
+ 			parts,
+ 			marks: marks.length > 0 ? marks : undefined,
+-			label: percent === null ? undefined : `${Math.round(percent)}%`,
++			label: percent === null ? undefined : formatNumber(tokens),
+ 			total: window > 0 ? total : undefined,
+ 			title: lines.join("\n"),
+--- a/packages/coding-agent/test/ui/status/composer-facts.test.ts
++++ b/packages/coding-agent/test/ui/status/composer-facts.test.ts
+@@ -205,3 +205,4 @@
+ 			expect(meter()).toMatchObject({
++				label: "150K",
+ 				value: 0.75,
+ 				parts: [{ value: 0.25 }, { value: 0.5, hatch: true }],
