@@ -20,12 +20,12 @@
   # can compare them with the installed files.
   managed = import ./managed.nix {inherit pkgs;};
 
-  # Inco is not an omp builtin. INCO_API_KEY comes from secrets.env (sourced
-  # by zsh). Standard model metadata advertises reasoning_effort support.
-  # Keep the existing `:fast` route for callers that select it explicitly.
-  models = {
-    providers.antigravity-cli.auth = "none";
-    providers.inco = {
+  models.providers = {
+    antigravity-cli.auth = "none";
+
+    # Inco is not an omp builtin. INCO_API_KEY comes from secrets.env (sourced
+    # by zsh). Keep the existing `:fast` route for explicit callers.
+    inco = {
       baseUrl = "https://api.inco.ai/v1";
       api = "openai-completions";
       apiKey = "INCO_API_KEY";
@@ -236,13 +236,15 @@
   };
 
   ompUnwrapped = omp.packages.${system}.default.overrideAttrs (old: {
-    patches = (old.patches or []) ++ [./agy-native-auth.patch];
+    patches = (old.patches or []) ++ [./agy-native-auth.patch ./context-tokens.patch];
     doCheck = true;
     checkPhase = ''
       runHook preCheck
       cp ${agyCredentialTest} packages/ai/test/antigravity-cli-credentials.test.ts
       bun test ./packages/ai/test/antigravity-cli-credentials.test.ts \
         ./packages/ai/test/antigravity-cli-host.test.ts
+      bun test ./packages/coding-agent/test/ui/status/composer-facts.test.ts \
+        ./packages/coding-agent/test/ui/status/native-bar.test.tsx
       runHook postCheck
     '';
   } // lib.optionalAttrs ((omp.rev or null) == "13399202cdaf91debacf2ba704be7472c1a0daba") {
