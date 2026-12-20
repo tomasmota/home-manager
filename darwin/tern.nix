@@ -76,7 +76,7 @@
     "ctrl+space>)" = "plugin.session-navigation.next";
   };
   retiredSettings = pkgs.writeText "tern-keyboard-retired.json" (builtins.toJSON retiredKeybinds);
-  omp = import ../agents/omp/managed.nix;
+  omp = import ../agents/omp/managed.nix {inherit pkgs;};
   # Declared state this command was built from. Checkout hashes let it say when
   # later edits are not in the build yet; nothing here is persisted at runtime.
   statusManifest = pkgs.writeText "tern-omp-status.json" (builtins.toJSON {

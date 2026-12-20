@@ -1,300 +1,233 @@
-// Session guard for infrastructure commands, written for a careless agent, not
-// an adversarial one. Static always-deny forms (organization-wide GCP changes,
-// forge repository/credential loss, force-pushing main) are native omp
-// `bash.patterns` in default.nix; this adds what globs cannot express: the
-// target environment, the working directory and a per-session switch.
-//
-//   /guard on (default)  deny prod changes; ask before control changes,
-//                        IaC apply/destroy/import/state edits and bulk deletes
-//   /guard off           deny prod changes; allow everything else
-//
-// Commands are read as typed. `bash -c`, eval subprocesses, scripts and
-// terminal key text are not inspected. Targets come from --context/--cluster,
-// --kube-context, helmfile -e, gcloud --project, IaC -chdir and the working
-// directory; a command that names no target is never treated as prod.
+// Static checks for infrastructure commands, not a sandbox. Never run inspected code.
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { cloud } from "./guard/cloud.ts";
+import { cluster } from "./guard/cluster.ts";
+import { bq } from "./guard/data.ts";
+import { inspectEval } from "./guard/eval.ts";
+import { cloudHttp } from "./guard/http.ts";
+import { iac } from "./guard/iac.ts";
+import { decide, strongest, type Command, type Env, type Finding, type Runtime, type RuntimeContext } from "./guard/policy.ts";
+import { runtimeFor } from "./guard/runtime.ts";
+import { walkShell } from "./guard/shell.ts";
 
-export type Finding = { level: "deny" | "ask"; reason: string };
-type Call = { targets: string[]; iac?: boolean; bulk?: boolean };
+export { environment, type EnvKind, type Finding, type RuntimeContext } from "./guard/policy.ts";
+
+// Stop at the script filename: flags and stdin after it are data, not code.
+function inlineScript({ tool, args, stdin }: Command): string | undefined {
+  const python = /^(?:python|pypy)(?:[23](?:\.\d+)?)?$/.test(tool);
+  if (!python && !/^(?:node(?:js)?|bun)$/.test(tool)) return;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "-") return stdin;
+    if (arg === "--") return i + 1 === args.length || args[i + 1] === "-" ? stdin : undefined;
+    if (!arg.startsWith("-")) return;
+    if (python) {
+      const inline = /^-[bBdEhiIOPqRsStuvVx]*c([\s\S]*)$/.exec(arg);
+      if (inline) return inline[1] || args[i + 1];
+      if (/^-[bBdEhiIOPqRsStuvVx]*m/.test(arg)) return;
+      if (/^(?:-W|-X|--check-hash-based-pycs)$/.test(arg)) i++;
+    } else {
+      if (/^(?:-e|-p|-pe|--eval|--print)$/.test(arg)) return args[i + 1];
+      if (/^--(?:eval|print)=/.test(arg)) return arg.slice(arg.indexOf("=") + 1);
+      if (/^(?:-r|--require|--import|--loader|--experimental-loader|--input-type|--env-file)$/.test(arg)) i++;
+    }
+  }
+  return stdin;
+}
+
+function scriptRuntime(cmd: Command): Runtime {
+  if (!cmd.clearEnv && !cmd.unsetVars?.length && !Object.keys(cmd.env).length) return cmd.runtime;
+  const env: Env = cmd.clearEnv ? {} : { ...cmd.runtime.env };
+  for (const key of cmd.unsetVars ?? []) delete env[key];
+  return { ...cmd.runtime, env: Object.assign(env, cmd.env) };
+}
+
+function inspect(source: string, cwd: string, on: boolean, runtime: Runtime, cell: boolean): Finding | undefined {
+  // An eval cell may launch a shell which launches another interpreter. Bound
+  // that crossing independently of nesting within either language's parser.
+  function script(code: string, dir: string, rt: Runtime, depth: number): Finding | undefined {
+    if (depth > 8) return { level: "ask", reason: "Nested scripts are too deep to inspect for infrastructure changes" };
+    return inspectEval(code, dir, (command, at = dir) => shell(command, at, rt, depth));
+  }
+
+  function shell(command: string | string[], dir: string, rt: Runtime, depth: number): Finding | undefined {
+    return walkShell(command, dir, rt, cmd => {
+      const code = inlineScript(cmd);
+      if (code !== undefined) return script(code, cmd.cwd, scriptRuntime(cmd), depth + 1);
+      const intent = cluster(cmd) ?? cloud(cmd) ?? cloudHttp(cmd) ?? bq(cmd) ?? iac(cmd);
+      return decide(cmd.tool, intent, on);
+    });
+  }
+
+  return cell ? script(source, cwd, runtime, 0) : shell(source, cwd, runtime, 0);
+}
+
+export function check(line: string, cwd: string, on: boolean, runtimeInput?: RuntimeContext): Finding | undefined {
+  return inspect(line, cwd, on, runtimeFor(runtimeInput), false);
+}
+
+export function checkEval(code: string, cwd: string, on: boolean, runtimeInput?: RuntimeContext): Finding | undefined {
+  return inspect(code, cwd, on, runtimeFor(runtimeInput), true);
+}
 
 const ENTRY_TYPE = "dev.tomasmota.guard";
+const APPROVAL_TIMEOUT = 120_000;
+type Branch = { on: boolean; file?: string };
 
-// The loader shares this module with subagent factories, so subagents follow
-// the main session's switch.
-let guardOn = true;
+// Omp rebinds this factory for each child. A child transcript lives below
+// <parent-without-.jsonl>/; advisors use the parent's own session manager.
+// Share only identified, currently relaxed roots, never a process-wide switch.
+const relaxed = new Map<string, Branch>();
 
-type Membership = Record<string, true | undefined>;
-const words = (text: string): Membership => Object.fromEntries(text.split(" ").map(word => [word, true]));
-
-function environment(target: string): "prod" | "control" | undefined {
-  const parts = target.toLowerCase().split(/[^a-z0-9]+/);
-  if (parts.some(part => part === "prod" || part === "production" || part === "prd")) return "prod";
-  return parts.includes("control") ? "control" : undefined;
+function interactive(ctx: ExtensionContext): boolean {
+  return ctx.agent.kind === "main" && ctx.hasUI === true && ctx.mode !== "print" && ctx.mode !== "json";
 }
 
-// Simple commands of a shell line, split on unquoted ; & | ( ) and newlines.
-// Quotes are removed; expansions stay literal text.
-function simpleCommands(line: string): string[][] {
-  const commands: string[][] = [];
-  let current: string[] = [];
-  let word = "";
-  let inWord = false;
-  let quote = "";
-  const endWord = () => {
-    if (inWord) current.push(word);
-    word = "";
-    inWord = false;
-  };
-  const endCommand = () => {
-    endWord();
-    if (current.length > 0) commands.push(current);
-    current = [];
-  };
-  for (let i = 0; i < line.length; i++) {
-    const char = line[i];
-    if (quote) {
-      if (char === quote) quote = "";
-      else if (char === "\\" && quote === '"' && i + 1 < line.length) word += line[++i];
-      else word += char;
-    } else if (char === "'" || char === '"') {
-      quote = char;
-      inWord = true;
-    } else if (char === "\\") {
-      if (line[i + 1] === "\n") i++;
-      else if (i + 1 < line.length) {
-        word += line[++i];
-        inWord = true;
-      }
-    } else if (char === "#" && !inWord) {
-      while (i + 1 < line.length && line[i + 1] !== "\n") i++;
-    } else if (char === " " || char === "\t") {
-      endWord();
-    } else if (";&|()\n".includes(char)) {
-      endCommand();
-    } else {
-      word += char;
-      inWord = true;
-    }
+function guarded(ctx: ExtensionContext, branch: Branch): boolean {
+  if (ctx.agent.kind === "main") return branch.on || branch.file !== ctx.sessionManager.getSessionFile();
+  if (!relaxed.size) return true;
+  const file = ctx.sessionManager.getSessionFile();
+  if (!file) return true;
+  if (relaxed.has(file)) return false;
+  for (const root of relaxed.keys()) {
+    if (root.endsWith(".jsonl") && file.startsWith(`${root.slice(0, -6)}/`)) return false;
   }
-  endCommand();
-  return commands;
-}
-
-// Interactive aliases from shell/aliases.nix that hide the verb.
-const ALIASES: Record<string, string[]> = {
-  k: ["kubectl"],
-  tfa: ["tofu", "apply"],
-  tfat: ["tofu", "apply"],
-  tfd: ["tofu", "destroy"],
-  tfu: ["tofu", "force-unlock"],
-};
-const WRAPPERS = words("sudo env command exec nohup time");
-
-function normalize(command: string[]): string[] {
-  let rest = command;
-  for (;;) {
-    while (rest.length > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rest[0])) rest = rest.slice(1);
-    if (rest.length > 0 && WRAPPERS[rest[0]] === true) rest = rest.slice(1);
-    else break;
-  }
-  if (rest.length === 0) return rest;
-  const name = rest[0].slice(rest[0].lastIndexOf("/") + 1);
-  return [...(Object.hasOwn(ALIASES, name) ? ALIASES[name] : [name]), ...rest.slice(1)];
-}
-
-function flagValues(args: string[], names: string[]): string[] {
-  const found: string[] = [];
-  args.forEach((arg, index) => {
-    for (const name of names) {
-      if (arg === name && index + 1 < args.length) found.push(args[index + 1]);
-      else if (arg.startsWith(`${name}=`)) found.push(arg.slice(name.length + 1));
-    }
-  });
-  return found;
-}
-
-const KUBECTL_MUTATING = words(
-  "apply create delete patch replace edit scale autoscale rollout label annotate taint drain cordon uncordon set expose run exec cp debug attach auth",
-);
-const KUBECTL_READS = words("get describe logs top explain api-resources api-versions version cluster-info diff events wait config port-forward");
-// Value flags that may sit between `delete` and the resource kind.
-const KUBECTL_VALUE_FLAGS = words("-f --filename -k --kustomize -n --namespace --context --cluster -l --selector -o --output --field-selector --grace-period --timeout");
-const BULK_KINDS = /^(?:ns|namespaces?|pvc|persistentvolumeclaims?|pv|persistentvolumes?|crds?|customresourcedefinitions?)(?:[.,/]|$)/;
-
-function kubectl(args: string[]): Call | undefined {
-  const at = args.findIndex(arg => KUBECTL_MUTATING[arg] === true || KUBECTL_READS[arg] === true);
-  const verb = args[at];
-  if (at < 0 || KUBECTL_READS[verb] === true) return undefined;
-  const after = args.slice(at + 1);
-  const operand = after.find((arg, index) => !arg.startsWith("-") && KUBECTL_VALUE_FLAGS[after[index - 1]] !== true);
-  if (verb === "rollout" && (operand === "status" || operand === "history")) return undefined;
-  if (verb === "auth" && operand !== "reconcile") return undefined;
-  const bulk = verb === "drain" ||
-    (verb === "delete" && (after.some(arg => /^(?:--all(?:-namespaces)?(?:=true)?|-A)$/.test(arg)) ||
-      (operand ?? "").split(",").some(kind => BULK_KINDS.test(kind))));
-  return { targets: flagValues(args, ["--context", "--cluster"]), bulk };
-}
-
-const HELM_MUTATING = words("install upgrade uninstall delete del rollback test");
-const HELM_READS = words("list ls status history get show template lint search repo dependency dep plugin package pull push registry version env completion create verify inspect");
-const HELMFILE_MUTATING = words("apply sync destroy delete");
-const HELMFILE_READS = words("diff template lint list status build deps repos fetch write-values show-dag version init cache");
-const HELM_BULK = words("uninstall delete del");
-const HELMFILE_BULK = words("destroy delete");
-
-function release(args: string[], mutating: Membership, reads: Membership, bulk: Membership, targets: string[]): Call | undefined {
-  const verb = args.find(arg => mutating[arg] === true || reads[arg] === true);
-  if (!verb || reads[verb] === true) return undefined;
-  return { targets: flagValues(args, targets), bulk: bulk[verb] === true };
-}
-
-const IAC_MUTATING = words("apply destroy import taint untaint force-unlock refresh");
-const IAC_STATE_MUTATING = words("rm mv push replace-provider");
-
-function iac(args: string[], dir: string): Call | undefined {
-  const mutating = args.some((arg, index) => IAC_MUTATING[arg] === true || (arg === "state" && IAC_STATE_MUTATING[args[index + 1]] === true));
-  if (!mutating) return undefined;
-  const chdir = flagValues(args, ["-chdir", "--chdir", "--terragrunt-working-dir", "--working-dir"]).at(-1);
-  return { targets: [chdir ? resolve(dir, expandHome(chdir)) : dir], iac: true };
-}
-
-const GCLOUD_MUTATING =
-  /^(?:create|delete|update|set|patch|deploy|resize|enable|disable|reset|start|stop|restart|suspend|resume|undelete|move|attach|detach|import|rollback|ssh|scp|(?:add|remove|set|delete|update|create)-[a-z-]+)$/;
-
-function gcloud(args: string[]): Call | undefined {
-  if (!args.some(arg => !arg.startsWith("-") && GCLOUD_MUTATING.test(arg))) return undefined;
-  return { targets: flagValues(args, ["--project"]) };
-}
-
-function classify(command: string[], dir: string): Call | undefined {
-  const [tool, ...args] = command;
-  switch (tool) {
-    case "kubectl":
-      return kubectl(args);
-    case "helm":
-      return release(args, HELM_MUTATING, HELM_READS, HELM_BULK, ["--kube-context"]);
-    case "helmfile":
-      return release(args, HELMFILE_MUTATING, HELMFILE_READS, HELMFILE_BULK, ["--kube-context", "-e", "--environment"]);
-    case "tofu":
-    case "terraform":
-    case "terragrunt":
-      return iac(args, dir);
-    case "gcloud":
-      return gcloud(args);
-    default:
-      return undefined;
-  }
-}
-
-function expandHome(path: string): string {
-  return path === "~" || path.startsWith("~/") ? `${process.env.HOME || homedir()}${path.slice(1)}` : path;
-}
-
-export function check(line: string, cwd: string, on: boolean): Finding | undefined {
-  let dir = cwd;
-  const asks: string[] = [];
-  for (const raw of simpleCommands(line)) {
-    const command = normalize(raw);
-    if (command[0] === "cd") {
-      if (command[1] !== "-") dir = resolve(dir, expandHome(command[1] ?? "~"));
-      continue;
-    }
-    const call = classify(command, dir);
-    if (!call) continue;
-    const shown = `\`${command.join(" ").slice(0, 200)}\``;
-    const environments = call.targets.map(environment);
-    if (environments.includes("prod")) return { level: "deny", reason: `${shown} changes production` };
-    if (!on) continue;
-    if (environments.includes("control")) asks.push(`${shown} changes the control environment`);
-    else if (call.iac) asks.push(`${shown} applies or rewrites infrastructure state`);
-    else if (call.bulk) asks.push(`${shown} deletes in bulk`);
-  }
-  return asks.length > 0 ? { level: "ask", reason: asks.join("; ") } : undefined;
+  return true;
 }
 
 function escapeHtml(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
 }
 
-async function requestApproval(ui: ExtensionContext["ui"], reason: string, preview: string): Promise<boolean> {
-  const title = "Guard: allow this infrastructure change?";
-  if (!ui.formDialog) return ui.confirm(title, `${reason}\n\n${preview}`);
+function visible(text: string): string {
+  return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
+    ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
 
-  const answer = await ui.formDialog(`<form>
+async function approveOnce(ui: ExtensionContext["ui"], reason: string, preview: string): Promise<boolean> {
+  const title = "Guard: allow this infrastructure change once?";
+  // The host may submit the current form values on timeout. Also bound hosts
+  // that never answer a dialog or ignore its configured countdown.
+  const controller = new AbortController();
+  const expired = Promise.withResolvers<boolean>();
+  const cancel = () => {
+    expired.resolve(false);
+    controller.abort();
+  };
+  const timer = setTimeout(cancel, APPROVAL_TIMEOUT);
+  const options = { signal: controller.signal, timeout: APPROVAL_TIMEOUT, onTimeout: cancel };
+  try {
+    const answer = ui.formDialog
+      ? ui.formDialog(`<form>
     <h2>${title}</h2>
     <p>${escapeHtml(reason)}</p>
     <pre>${escapeHtml(preview)}</pre>
-    <label><input type="radio" name="decision" value="approve" checked> Approve once</label>
-    <label><input type="radio" name="decision" value="reject"> Reject</label>
-  </form>`);
-  return answer?.data.decision === "approve" && !answer.timedOut;
+    <label><input type="radio" name="decision" value="reject" checked> Reject</label>
+    <label><input type="radio" name="decision" value="approve"> Approve once</label>
+  </form>`, options).then(result => result?.data?.decision === "approve" && (result.timedOut === undefined || result.timedOut === false))
+      : ui.confirm(title, `${reason}\n\n${preview}`, { ...options, initialIndex: 1 }).then(yes => yes === true);
+    return await Promise.race([expired.promise, answer]) && !controller.signal.aborted;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function block(reason: string) {
+  return { block: true, reason: `Guard: ${reason}` };
 }
 
 export default function guard(pi: ExtensionAPI): void {
-  const show = (ctx: ExtensionContext) => ctx.ui.setStatus("guard", guardOn ? undefined : "guard off");
+  let branch: Branch = { on: true };
 
-  // The switch recorded on the current branch; undefined when never set.
-  const recorded = (ctx: ExtensionContext): boolean | undefined => {
-    let on: boolean | undefined;
-    for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type === "custom" && entry.customType === ENTRY_TYPE) on = (entry.data as { on?: boolean } | undefined)?.on !== false;
-    }
-    return on;
+  const detach = () => {
+    if (branch.file && relaxed.get(branch.file) === branch) relaxed.delete(branch.file);
+    branch = { on: true };
   };
-
-  // Every session starts guarded unless it recorded `/guard off`, `/new` included.
-  const restore = (ctx: ExtensionContext) => {
-    if (ctx.agent?.kind !== "main") return;
-    guardOn = recorded(ctx) ?? true;
-    show(ctx);
+  const publish = (ctx: ExtensionContext, on: boolean) => {
+    branch = { on, file: ctx.sessionManager.getSessionFile() };
+    if (branch.file) {
+      if (on) relaxed.delete(branch.file);
+      else relaxed.set(branch.file, branch);
+    }
+    if (ctx.hasUI) ctx.ui.setStatus("guard", on ? undefined : "guard off");
+  };
+  const restore = (ctx: ExtensionContext, fresh = false) => {
+    if (ctx.agent.kind !== "main") return;
+    detach();
+    const saved = fresh ? undefined : ctx.sessionManager.getBranch().findLast(
+      entry => entry.type === "custom" && entry.customType === ENTRY_TYPE,
+    );
+    publish(ctx, saved?.type !== "custom" || (saved.data as { on?: unknown } | undefined)?.on !== false);
   };
   pi.on("session_start", (_event, ctx) => restore(ctx));
-  pi.on("session_switch", (_event, ctx) => restore(ctx));
+  pi.on("session_switch", (event, ctx) => restore(ctx, event.reason === "new"));
   pi.on("session_branch", (_event, ctx) => restore(ctx));
   pi.on("session_tree", (_event, ctx) => restore(ctx));
+  pi.on("session_clear", (_event, ctx) => restore(ctx));
+  pi.on("session_shutdown", detach);
 
   pi.registerCommand("guard", {
     description: "Infrastructure guard for this session: /guard [on|off]",
     getArgumentCompletions: prefix => {
-      const items = [
-        { value: "on", label: "on", description: "Ask before control changes, IaC applies and bulk deletes" },
-        { value: "off", label: "off", description: "Allow them; production changes stay denied" },
+      const choices = [
+        { value: "on", label: "on", description: "Ask before dev/playground IaC and destructive changes" },
+        { value: "off", label: "off", description: "Relax only explicit dev/playground IaC and destructive changes" },
       ].filter(item => item.value.startsWith(prefix.trim().toLowerCase()));
-      return items.length > 0 ? items : null;
+      return choices.length ? choices : null;
     },
     handler: async (args, ctx) => {
+      if (!interactive(ctx)) return;
       const choice = args.trim().toLowerCase();
-      if (choice !== "" && choice !== "on" && choice !== "off") {
+      if (choice && choice !== "on" && choice !== "off") {
         ctx.ui.notify("Usage: /guard [on|off]", "error");
         return;
       }
-      if (choice !== "" && (choice === "on") !== guardOn) {
-        guardOn = choice === "on";
-        pi.appendEntry(ENTRY_TYPE, { on: guardOn });
-        show(ctx);
+      if (choice && (choice === "on") !== branch.on) {
+        const on = choice === "on";
+        pi.appendEntry(ENTRY_TYPE, { on });
+        detach();
+        publish(ctx, on);
       }
-      ctx.ui.notify(guardOn
-        ? "Guard on: production changes are denied; control changes, IaC applies and bulk deletes ask first."
-        : "Guard off for this session: only production changes and the static denies are blocked.", "info");
+      ctx.ui.notify(branch.on
+        ? "Guard on: dev/playground IaC and destructive changes also require approval."
+        : "Guard off for this session: only explicit dev/playground IaC and destructive changes are relaxed.", "info");
     },
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName !== "bash") return undefined;
-    const input = event.input as { command?: unknown; cwd?: unknown };
-    if (typeof input.command !== "string") return undefined;
-    const cwd = typeof input.cwd === "string" && !input.cwd.includes("://") ? resolve(ctx.cwd, expandHome(input.cwd)) : ctx.cwd;
-    const finding = check(input.command, cwd, guardOn);
-    if (!finding) return undefined;
-    if (finding.level === "deny") {
-      return { block: true, reason: `Guard: ${finding.reason}. Do not retry or work around this; ask the user to run it themselves.` };
+    const tool = event.toolName;
+    if (tool !== "bash" && tool !== "eval") return;
+    try {
+      const input = event.input as { command?: unknown; code?: unknown; cwd?: unknown } | null;
+      const source = tool === "bash" ? input?.command : input?.code;
+      const dir = input?.cwd;
+      if (typeof source !== "string" || !source.trim() || source.includes("\0") ||
+          typeof ctx.cwd !== "string" || !ctx.cwd ||
+          (dir !== undefined && (typeof dir !== "string" || dir.includes("\0") || dir.includes("://")))) {
+        return block(`denied: invalid ${tool} input`);
+      }
+      const current = branch;
+      const on = guarded(ctx, current);
+      const run = tool === "bash" ? check : checkEval;
+      let finding = run(source, ctx.cwd, on);
+      // Omp normally runs in the session directory. A supplied cwd must not
+      // conceal a production operation on a host that ignores that field.
+      const cwd = dir ? resolve(ctx.cwd, dir.replace(/^~(?=\/|$)/, () => homedir())) : ctx.cwd;
+      if (cwd !== ctx.cwd && finding?.level !== "deny") finding = strongest(finding, run(source, cwd, on));
+      if (!finding) return;
+      if (finding.level === "deny") return block(`denied: ${finding.reason}. Do not retry or work around this.`);
+      if (!interactive(ctx)) return block(`approval required: ${finding.reason}`);
+      const where = cwd === ctx.cwd ? cwd : `${cwd} (session: ${ctx.cwd})`;
+      const approved = await approveOnce(ctx.ui, finding.reason, visible(`${tool} in ${where}\n${source}`));
+      if (!approved || current !== branch || !interactive(ctx)) {
+        return block("not approved: this call needs an explicit one-time decision.");
+      }
+    } catch {
+      return block(`denied: could not safely inspect the ${tool} call`);
     }
-    if (!ctx.hasUI || ctx.agent?.kind === "sub") {
-      return { block: true, reason: `Guard: ${finding.reason}, which needs the user's approval and none is possible here. Ask the user.` };
-    }
-    const approved = await requestApproval(ctx.ui, finding.reason, input.command);
-    return approved ? undefined : { block: true, reason: "Guard: the user rejected this command." };
   });
 }

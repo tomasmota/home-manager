@@ -106,7 +106,7 @@
         js-tests =
           pkgs.runCommand "js-tests" {
             nativeBuildInputs =
-              [pkgs.nodejs_24 pkgs.findutils pkgs.git]
+              [pkgs.nodejs_24 pkgs.findutils pkgs.git pkgs.shfmt]
               ++ lib.optionals pkgs.stdenv.hostPlatform.isDarwin [pkgs.darwin.ps];
           } ''
             export HOME="$TMPDIR/home"

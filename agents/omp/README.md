@@ -167,11 +167,12 @@ additional background, never implicitly the session's current work item.
 
 ## Infrastructure guard
 
-- `default.nix` uses native `bash.patterns` denies for organization-wide GCP changes, project/repository deletion, credential loss and force-pushing main/master; other tools remain `yolo`.
-- [`guard.ts`](guard.ts) denies mutations explicitly targeting prod (including IaC working directories); `/guard on` (default) asks before control changes, IaC applies/state edits and bulk cluster deletes, while `/guard off` allows those for this session. Resume/branch restore the recorded choice, new sessions default on, and subagents share the main session's switch but cannot approve prompts.
-- This is an accident guard, not containment: it does not resolve implicit kube/gcloud targets or inspect scripts, eval subprocesses, `bash -c` or terminal keys. Keep targets explicit; new processes load extension changes.
+- [`guard.ts`](guard.ts) checks cloud and infrastructure commands in `bash` and `eval` with your normal credentials. It is not a sandbox and cannot reliably detect arbitrary code or SDK calls.
+- Destructive production operations, switches to production and organization-wide GCP changes are blocked. Other risky calls require one-time human approval; timeouts, unattended runs and subagents cannot approve them.
+- `/guard on` is the default. `/guard off` skips approval only for IaC and destructive operations with explicitly safe targets (e.g. dev or playground). Control, unknown or implicit targets and context switches stay guarded.
+- `default.nix` uses native `bash.patterns` denies for organization-wide GCP changes (organizations, folders, org-policies, billing, VPC-SC), project/repository deletion, credential loss and force-pushing main/master; other tools remain `yolo`.
 
-Regression checks: `node --test agents/omp/guard.test.mjs`.
+Regression checks with Node 24 and `shfmt` on `PATH`: `node --test agents/omp/guard*.test.mjs`.
 
 ## Session reference
 

@@ -18,7 +18,7 @@
 
   # Extensions and MCP servers are declared in managed.nix so tern-omp-status
   # can compare them with the installed files.
-  managed = import ./managed.nix;
+  managed = import ./managed.nix {inherit pkgs;};
 
   # Inco is not an omp builtin. INCO_API_KEY comes from secrets.env (sourced
   # by zsh). Standard model metadata advertises reasoning_effort support.
@@ -98,6 +98,11 @@
           "gh repo transfer*"
           "gcloud* projects delete *"
           "gcloud auth revoke*"
+          "gcloud* billing projects unlink *"
+          "gcloud* billing projects link *"
+          "gcloud* billing accounts set-iam-policy *"
+          "gcloud* billing accounts add-iam-policy-binding *"
+          "gcloud* billing accounts remove-iam-policy-binding *"
           "git push*--force* main"
           "git push*--force* master"
           "git push*-f * main"
@@ -122,7 +127,18 @@
           "enable-enforce"
           "disable-enforce"
           "undelete"
+        ]
+        ++ map (verb: "gcloud* access-context-manager* ${verb} *") [
+          "create"
+          "delete"
+          "update"
+          "replace-all"
+          "commit"
+          "set-iam-policy"
+          "add-iam-policy-binding"
+          "remove-iam-policy-binding"
         ]);
+
     extensions = map (e: e.store) managed.extensions;
 
     # Public skills use standard ~/.agents discovery; private/team stay private.
