@@ -1,5 +1,6 @@
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 import { strongest, type Finding } from "./policy.ts";
+import { interpreter, uvRun } from "./wrappers.ts";
 
 // Group delimiters once. Only calls, not arbitrary strings that resemble commands,
 // are execution sites. Interpolations have their own tokens (including nested calls).
@@ -111,6 +112,7 @@ type Fields = Map<string, Value>;
 type Value = string | string[] | Fields;
 const unknown = "$__eval_arg", opaque = "$__eval_infra", spreadArg = "$__eval_spread", inherited = "\0";
 const infra = /\b(?:kubectl|k|ks|kn|knettool|helmfile|helm|gcloud|gsutil|bq|terraform|tofu|terragrunt|flux|argocd|tfi|tfa|tfat|tfd|tfu)\b|--(?:kube-context|context|project|configuration)\b|gs:\/\/|\.googleapis\.com\b/;
+const kubeData = /^(?:--(?:field-selector|selector|sort-by)|-l|(?:--output=|-o=)?(?:jsonpath|jsonpath-as-json|custom-columns))=/;
 const envName = /^(?:process\.env|Bun\.env|os\.environ)$/;
 const scalar = (v: Value | undefined) => typeof v === "string" ? v : unknown;
 const library = (name: string) => name === "bun" ? "Bun" : name.replace(/^node:/, "");
@@ -119,6 +121,57 @@ const argv = /^(?:subprocess\.(?:run|call|check_call|check_output|Popen)|Bun\.sp
 const node = /^(?:child_process\.)?(?:spawn|execFile)(?:Sync)?$/;
 function executable(name: string) {
   return shell.test(name) || argv.test(name) || node.test(name) || name === "tool.bash" || name === "asyncio.create_subprocess_exec";
+}
+
+// Only native argv has a data boundary. In a shell string, trailing text
+// can start another command. Nested calls still get their own inspection.
+function dataArguments(argv: string[], forwarded?: Token[][]): boolean {
+  const uv = basename(argv[0] ?? "") === "uv";
+  const at = uv ? uvRun(argv, 0) : 0;
+  if (at === undefined || !argv[at]) return false;
+  const tool = basename(argv[at]);
+  const plain = /^(?:echo|printf|cat|wc|grep|egrep|fgrep)$/.test(tool);
+  const end = plain || (uv && tool.endsWith(".py")) ? at : interpreter(tool, argv, undefined, at + 1)?.file;
+  if (end === undefined) return false;
+  for (let i = 0; i <= end; i++) {
+    // At a forwarded call a local binding can shadow any nonliteral prefix.
+    if (forwarded && (forwarded[i]?.length !== 1 || forwarded[i][0].parts?.length !== 1)) return false;
+    if (argv[i].includes("$__eval_")) {
+      // A single interpolated directory plus a fixed script path is one
+      // operand, unlike a bare unknown, a spread, or an opaque expression.
+      if (plain || i !== end || !argv[i].startsWith(`${unknown}/`) || argv[i].includes("$__eval_", unknown.length)) return false;
+    }
+  }
+  return plain || /\.(?:py|[cm]?[jt]sx?)$/.test(argv[end]);
+}
+
+// A local runner may capture output after spawning. Only move inspection to
+// its callers when the very first operation forwards the sole parameter
+// unchanged, with no options that could affect the command or its target.
+function spawnForwarder(line: Token[]): Token | undefined {
+  if (line[0].key !== "const" || line[2]?.key !== "=" || !/^[\w$]+$/.test(line[1].key)) return;
+  let i = line[3]?.key === "async" ? 4 : 3;
+  const param = line[i++];
+  if (line[i++]?.key !== "=" || line[i++]?.key !== ">") return;
+  const id = param.key === "(" && param.body?.length === 1 ? param.body[0].key : param.key;
+  if (!/^[\w$]+$/.test(id)) return;
+  const block = line[i]?.key === "{";
+  const first = block ? split(line[i].body!, ";")[0] : line.slice(i);
+  if (!first) return;
+  const start = first[0].key === "const" && first[2]?.key === "=" ? 3 : first[0].key === "return" ? 1 : 0;
+  const [base, dot, method, call] = first.slice(start);
+  if (base?.key !== "Bun" || dot?.key !== "." || !/^spawn(?:Sync)?$/.test(method?.key) || call?.key !== "(") return;
+  const params = split(call.body!, ",");
+  if (params[0]?.length !== 1 || params[0][0].key !== id || params.length > 2) return;
+  if (params[1]) {
+    const [options] = params[1];
+    if (params[1].length !== 1 || options.key !== "{") return;
+    for (const field of split(options.body!, ",")) {
+      if (field.length !== 3 || !/^std(?:in|out|err)$/.test(field[0].key) ||
+          field[1].key !== ":" || field[2].parts?.length !== 1) return;
+    }
+  }
+  return call;
 }
 
 export function inspectEval(
@@ -132,6 +185,10 @@ export function inspectEval(
   let finding: Finding | undefined;
   let budget = 131072 + 8 * code.length, calls = 64;
   let sawInfra = false;
+  const runners = new Map<string, { declaration: Token; used: boolean }>();
+  const forwarded = new Set<Token>();
+  let infraInCell = false;
+  const unresolved: Finding = { level: "ask", reason: "eval builds an unresolved infrastructure command" };
   function spend(size: number) {
     budget -= size;
     if (budget < 0) throw limit;
@@ -287,7 +344,7 @@ export function inspectEval(
     return hints(ts) ? opaque : spreadArg;
   }
 
-  function execute(name: string, call: Token) {
+  function execute(name: string, call: Token, forwardedArgs?: Token[][]) {
     if (--calls < 0) throw limit;
     const tag = call.key === "`";
     const params = tag ? [] : split(call.body!, ",");
@@ -314,11 +371,16 @@ export function inspectEval(
     const head = typeof source === "string" ? source.trimStart().split(/\s+/, 1)[0] : source[0];
     const suspected = infra.test(text);
     sawInfra ||= suspected;
-    // Unresolved expressions can hide whole commands after an innocent prefix.
-    // Unknown argv spreads can also replace a known-safe target or action.
-    if (text.includes(opaque) || (suspected && text.includes(spreadArg)) ||
-        (head?.includes("$__eval_") && (suspected || infra.test(code) || (tag ? hints([call]) : hints(positional[0] ?? []))))) {
-      record({ level: "ask", reason: "eval builds an unresolved infrastructure command" });
+    // A computed kubectl selector or output format within one argv element
+    // cannot supply another flag. Spreads and shell strings still can.
+    const uncertainArgs = suspected && text.includes(spreadArg) &&
+      (!Array.isArray(source) || (head !== "kubectl" && head !== "k") ||
+        source.some(arg => arg.includes(spreadArg) && !kubeData.test(arg)));
+    const uncertainHead = head?.includes("$__eval_") && (suspected || infraInCell || (tag ? hints([call]) : hints(positional[0] ?? [])));
+    if (uncertainHead) record(unresolved);
+    else if (text.includes(opaque) || uncertainArgs || forwardedArgs) {
+      const viaShell = options.has("shell") && !/^(?:false|False)$/.test(scalar(options.get("shell")));
+      if (viaShell || !Array.isArray(source) || !dataArguments(source, forwardedArgs)) record(unresolved);
     }
     if (finding?.level === "deny") return;
     const child = options.get("env");
@@ -342,6 +404,22 @@ export function inspectEval(
           const t = ts[i];
           if (t.body) visit(t.body, t.key === "{", true);
           if (t.parts) for (const p of t.parts) if (typeof p !== "string") visit(p);
+          const runner = runners.get(t.key);
+          if (runner && t !== runner.declaration) {
+            const call = ts[i + 1];
+            const args = call?.key === "(" ? call.body! : [];
+            if (args.length === 1 && args[0].key === "[" && ts[i - 1]?.key !== "." && ts[i - 1]?.key !== "?.") {
+              runner.used = true;
+              // A nested caller may shadow outer bindings. Only trust literals,
+              // unbound names (kept unknown), and fixed kubectl data arguments.
+              const items = split(args[0].body!, ",");
+              const kube = items.length && /^(?:kubectl|k)$/.test(keyOf(items[0][0]));
+              const uncertain = infraInCell && items.some(([arg, extra]) =>
+                extra || (arg.parts ? arg.parts.length !== 1 && !(kube && kubeData.test(String(arg.parts[0])))
+                                    : arg.body || bindings.has(arg.key)));
+              execute("Bun.spawn", call, uncertain ? items : undefined);
+            } else if (infraInCell) record(unresolved);
+          }
           if (ts[i - 1]?.key === "." || ts[i - 1]?.key === "?.") continue;
           if (!/^[\w$]+$/.test(t.key) && t.key !== "{" && !(t.key === "(" && /^(?:\.|\(|`)$/.test(ts[i + 1]?.key))) continue;
           const { name, end } = member(ts, i);
@@ -401,7 +479,7 @@ export function inspectEval(
           }
           if (next?.key !== "(" && next?.key !== "`") continue;
           if (executable(name)) {
-            execute(name, next);
+            if (!forwarded.has(next)) execute(name, next);
           } else if (next.body && /^(?:push|append|extend|splice|unshift|pop|shift|reverse|sort)$/.test(field) && Array.isArray(bindings.get(parent))) {
             const base = value([t]) as string[];
             const items = split(next.body, ",");
@@ -431,8 +509,20 @@ export function inspectEval(
       }
     }
   }
-  try { visit(tokenize(code), true); }
-  catch (error) {
+  try {
+    const tokens = tokenize(code);
+    infraInCell = infra.test(code);
+    if (code.includes("Bun") && code.includes("spawn")) {
+      for (const line of split(tokens, ";")) {
+        const call = spawnForwarder(line);
+        if (!call) continue;
+        runners.set(line[1].key, { declaration: line[1], used: false });
+        forwarded.add(call);
+      }
+    }
+    visit(tokens, true);
+    if (infraInCell) for (const runner of runners.values()) if (!runner.used) record(unresolved);
+  } catch (error) {
     if (error !== limit) throw error;
     if (sawInfra || infra.test(code)) record({ level: "ask", reason: "eval exceeds the infrastructure analysis limit" });
   }

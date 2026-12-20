@@ -118,6 +118,81 @@ await sh("kubectl --context prod delete ns jobs")`,
     `child_process.execFileSync("helm", ["--kube-context", "prod", "list"])`,
   ]),
 
+  // A named script consumes everything after its filename as data, not interpreter flags.
+  ...cells("allow", [
+    `const offlinePlan = async (items=buildFixture().items, flags=[]) => {
+      const folder = await fs.mkdtemp(tmpdir());
+      const file = folder + "/inventory.json";
+      return Bun.spawnSync(["uv", "run", "--offline", "--no-project", "python", "-B",
+        \`\${root}/scripts/preflight.py\`, "--version", "1.2.3", "--context", "fixture", "--inventory", file, ...flags], {cwd: folder})
+    }`,
+    `subprocess.run(["python3.12", "-I", "-W", "ignore", "report.py", "--project", "test", *options])`,
+    `Bun.spawn(["uv", "run", "--with", "click", "--", "report.py", "--context=fixture", ...opts])`,
+    `child_process.spawn("node", ["--import", "./register.mjs", "fixture.mjs", "--eval", "kubectl", ...args])`,
+    `Bun.spawn(["bun", "--", "report.ts", "--configuration", ...args])`,
+    `const run = args => Bun.spawn(args); run(["python", "test.py", "--context", ...options])`,
+    `Bun.spawn(["printf", "%s", "kubectl --context prod", ...examples])`,
+    `subprocess.run(["grep", "--context", "2", "terraform", *files])`,
+    'Bun.spawn(["kubectl", "--context=prod", "get", "pods", `--sort-by=${field()}`, `--output=custom-columns=${columns.join(",")}`])',
+  ]),
+  ...cells("ask", [
+    `Bun.spawn([program, "report.py", "--context", ...flags])`,
+    `Bun.spawn(["uv", "run", program, "--context", "fixture", ...flags])`,
+    `Bun.spawn(["python", "-X", ...options, "report.py", "--context", ...flags])`,
+    `Bun.spawn(["python", "-c", code, "--context", ...flags])`,
+    `Bun.spawn(["python", "-", "--context", ...flags])`,
+    `Bun.spawn(["sh", "-c", "echo --context", ...args])`,
+    `Bun.spawn(["uv", "run", ...options, "python", "report.py", "--context", "fixture"])`,
+    `Bun.spawn(["uv", "run", "--unknown", "python", "report.py", "--context", ...flags])`,
+    `Bun.spawn(["python", ...options, "report.py", "--context", "fixture"])`,
+    `Bun.spawn(["python", script, "--context", "fixture", ...flags])`,
+    `Bun.spawn(["python", "-m", "tools", "report.py", "--context", ...flags])`,
+    `Bun.spawn(["node", "--unknown", "report.js", "--project", ...flags])`,
+    `Bun.spawn(["uv", "run", "kubectl", "--context", "prod", ...actions])`,
+    `Bun.spawn(["kubectl", "--context=prod", "get", "pods", ...format])`,
+    `const file = "report.py"; const run = args => Bun.spawn(args); const check = file => run(["python", file, "--context", ...flags])`,
+    `child_process.spawn("python", ["report.py", "--context", ...opts], {shell: true})`,
+    'await sh(`python report.py --context fixture ${options.join(" ")}`)',
+  ]),
+  ...cells("deny", [
+    `Bun.spawn(["uv", "run", "--offline", "python", "-Bc", 'import os; os.system("kubectl --context prod delete ns jobs")', ...flags])`,
+    `Bun.spawn(["node", "--eval", 'child_process.execSync("gcloud projects delete example-dev")', ...args])`,
+    'Bun.spawn(["python", "report.py", "--context", `${await sh("kubectl --context prod delete ns jobs")}`, ...args])',
+    `Bun.spawn(["python", "report.py", "--context", ...args]); Bun.spawn(["kubectl", "--context=prod", "delete", "ns", "jobs"])`,
+    'Bun.spawn(["kubectl", "--context=prod", "delete", "pods", `-l=${labels.join(",")}`])',
+  ]),
+
+  // Inspect argv at every direct use of a local spawn helper, not just its definition.
+  ...cells("allow", [
+    `const capture = async (args) => {
+      const proc = Bun.spawn(args, {stdout: "pipe", stderr: "pipe"});
+      return new Response(proc.stdout).text()
+    };
+    const list = async (ns, labels) => {
+      const expr = String.raw\`{.items[*].metadata.name}\`;
+      return await capture(["kubectl", "--context", "prod", "--namespace", ns, "get", "pods",
+        \`--selector=app in (\${labels.join(",")})\`, "-o", \`jsonpath=\${expr}\`])
+    }; await list(group, names)`,
+    `const run = args => Bun.spawnSync(args); run(["kubectl", "--context=prod", "get", "nodes"]); run(["git", "status"])`,
+  ]),
+  ...cells("ask", [
+    `const run = args => Bun.spawn(args); run(["kubectl", "--context=prod", "apply", "-f", "api.yaml"])`,
+    `const run = args => Bun.spawn(args); run(["kubectl", "get", "pods"]); run(other)`,
+    `const run = args => Bun.spawn(args); run(["kubectl", "get", "pods"]); jobs.map(run)`,
+    `const run = args => Bun.spawn(args); run(["kubectl", "--context=prod", ...extra])`,
+    `const run = args => Bun.spawn(args); run(["kubectl", "--context=prod", action, "pods"])`,
+    `const run = args => Bun.spawn(args, {env: custom}); run(["kubectl", "get", "pods"])`,
+    `const run = args => { args.reverse(); return Bun.spawn(args) }; run(["kubectl", "get", "pods"])`,
+    `const ctx = "dev"; const run = args => Bun.spawn(args); const change = ctx => run(["kubectl", "--context", ctx, "apply", "-f", "x"])`,
+    'const ctx = "dev"; const run = args => Bun.spawn(args); const change = ctx => run(["kubectl", `--context=${ctx}`, "apply", "-f", "x"])',
+    'await sh(`kubectl --context prod get pods --selector=${makeSelector()}`)',
+  ]),
+  ...cells("deny", [
+    `const run = args => Bun.spawn(args); run(["kubectl", "get", "pods"]); run(["kubectl", "--context=prod", "delete", "ns", "jobs"])`,
+    'const run = args => Bun.spawn(args); run(["kubectl", "--context=prod", "delete", "pods", `--selector=${makeSelector()}`])',
+    `const run = args => Bun.spawn(args); run(["kubectl", "get", "pods"]); Bun.spawn(["helm", "--kube-context=prod", "uninstall", "api"])`,
+  ]),
+
   // Unknown targets/actions need approval. A dynamic resource name alone need not hide a known decision.
   ...cells("ask", [
     'await sh`kubectl --context ${ctx} apply -f api.yaml`',

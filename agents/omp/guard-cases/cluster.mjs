@@ -4,6 +4,8 @@ export default [
   // Reads: verbs also occur in namespaces, object names, permissions and filters.
   ...group("allow", [
     "kubectl --context=prod -n delete get deployment/restart -o yaml",
+    "kubectl --context prod --as-user-extra scope=delete --proxy-url http://localhost:9000 get pods",
+    "k --context prod --username delete --password fixture get pods",
     "k --request-timeout 5s --context prod get pods -l action=delete -A",
     "kubectl describe secret apply --context production --namespace=patch",
     "kubectl -n drain logs deploy/delete -c restart --previous --context prod",
@@ -101,6 +103,7 @@ export default [
   ]),
   ...group("deny", [
     "kubectl --context prod delete pods -l app=web",
+    "kubectl --context prod --username get --as-user-extra scope=read delete namespace jobs",
     "k delete po -lapp=api --context prod -n workers",
     "kubectl delete --selector=job-name=cleanup pods --context=prod",
     "kubectl --context prod delete pods --field-selector status.phase=Failed",

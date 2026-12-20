@@ -11,31 +11,9 @@ import { iac } from "./guard/iac.ts";
 import { decide, strongest, type Command, type Env, type Finding, type Runtime, type RuntimeContext } from "./guard/policy.ts";
 import { runtimeFor } from "./guard/runtime.ts";
 import { walkShell } from "./guard/shell.ts";
+import { interpreter } from "./guard/wrappers.ts";
 
 export { environment, type EnvKind, type Finding, type RuntimeContext } from "./guard/policy.ts";
-
-// Stop at the script filename: flags and stdin after it are data, not code.
-function inlineScript({ tool, args, stdin }: Command): string | undefined {
-  const python = /^(?:python|pypy)(?:[23](?:\.\d+)?)?$/.test(tool);
-  if (!python && !/^(?:node(?:js)?|bun)$/.test(tool)) return;
-  for (let i = 0; i < args.length; i++) {
-    const arg = args[i];
-    if (arg === "-") return stdin;
-    if (arg === "--") return i + 1 === args.length || args[i + 1] === "-" ? stdin : undefined;
-    if (!arg.startsWith("-")) return;
-    if (python) {
-      const inline = /^-[bBdEhiIOPqRsStuvVx]*c([\s\S]*)$/.exec(arg);
-      if (inline) return inline[1] || args[i + 1];
-      if (/^-[bBdEhiIOPqRsStuvVx]*m/.test(arg)) return;
-      if (/^(?:-W|-X|--check-hash-based-pycs)$/.test(arg)) i++;
-    } else {
-      if (/^(?:-e|-p|-pe|--eval|--print)$/.test(arg)) return args[i + 1];
-      if (/^--(?:eval|print)=/.test(arg)) return arg.slice(arg.indexOf("=") + 1);
-      if (/^(?:-r|--require|--import|--loader|--experimental-loader|--input-type|--env-file)$/.test(arg)) i++;
-    }
-  }
-  return stdin;
-}
 
 function scriptRuntime(cmd: Command): Runtime {
   if (!cmd.clearEnv && !cmd.unsetVars?.length && !Object.keys(cmd.env).length) return cmd.runtime;
@@ -54,7 +32,7 @@ function inspect(source: string, cwd: string, on: boolean, runtime: Runtime, cel
 
   function shell(command: string | string[], dir: string, rt: Runtime, depth: number): Finding | undefined {
     return walkShell(command, dir, rt, cmd => {
-      const code = inlineScript(cmd);
+      const code = interpreter(cmd.tool, cmd.args, cmd.stdin)?.code;
       if (code !== undefined) return script(code, cmd.cwd, scriptRuntime(cmd), depth + 1);
       const intent = cluster(cmd) ?? cloud(cmd) ?? cloudHttp(cmd) ?? bq(cmd) ?? iac(cmd);
       return decide(cmd.tool, intent, on);

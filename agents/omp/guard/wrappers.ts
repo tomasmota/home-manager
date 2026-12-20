@@ -39,11 +39,63 @@ function operands(argv: string[], at: number, values: string, option?: (name: st
   return at;
 }
 
+// uv run forwards the command's own arguments verbatim. Only cross options
+// whose arity we know; e.g. --module and --script select other execution modes.
+export function uvRun(argv: string[], at: number): number | undefined {
+  if (argv[at + 1] !== "run") return;
+  for (let i = at + 2; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") return i + 1;
+    if (!arg.startsWith("-")) return i;
+    if (/^(?:--offline|--no-project|--no-config|--isolated|--no-sync|--locked|--frozen|-q|--quiet|-v|--verbose)$/.test(arg)) continue;
+    if (!/^(?:-p|--python|--project|--with|--with-requirements)(?:=|$)/.test(arg)) return;
+    if (!arg.includes("=")) i++;
+  }
+}
+
+// Inline inspection and argv uncertainty must agree on where code ends.
+// An unfamiliar flag doesn't prevent finding inline code, but its operand
+// could be mistaken for a script, so don't certify a filename after it.
+export function interpreter(tool: string, args: string[], stdin?: string, start = 0) {
+  const python = /^(?:python|pypy)(?:[23](?:\.\d+)?)?$/.test(tool);
+  if (!python && !/^(?:node(?:js)?|bun)$/.test(tool)) return;
+  let known = true;
+  for (let i = start; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "-") return { code: stdin };
+    if (arg === "--") {
+      if (i + 1 === args.length || args[i + 1] === "-") return { code: stdin };
+      return known ? { file: i + 1 } : undefined;
+    }
+    if (!arg.startsWith("-")) return known ? { file: i } : undefined;
+    if (python) {
+      const inline = /^-[bBdEhiIOPqRsStuvVx]*c([\s\S]*)$/.exec(arg);
+      if (inline) return { code: inline[1] || args[i + 1] };
+      if (/^-[bBdEhiIOPqRsStuvVx]*m/.test(arg)) return;
+      if (/^(?:-W|-X|--check-hash-based-pycs)$/.test(arg)) i++;
+      else if (!/^-[bBdEhiIOPqRsStuvVx]+$/.test(arg)) known = false;
+    } else {
+      if (/^(?:-e|-p|-pe|--eval|--print)$/.test(arg)) return { code: args[i + 1] };
+      if (/^--(?:eval|print)=/.test(arg)) return { code: arg.slice(arg.indexOf("=") + 1) };
+      if (/^(?:-r|--require|--import|--loader|--experimental-loader|--input-type|--env-file)$/.test(arg)) i++;
+      else if (!/^(?:--no-warnings|--enable-source-maps|--experimental-strip-types|--strip-types)$/.test(arg)) known = false;
+    }
+  }
+  return { code: stdin };
+}
+
 export function unwrap(argv: string[], base: Omit<Command, "tool" | "args">) {
   const cmd: Command = { ...base, tool: "", args: [] };
   let at = 0, external = false, batch = false;
   while (at < argv.length) {
     const tool = basename(argv[at]);
+    if (tool === "uv") {
+      const command = uvRun(argv, at);
+      if (command === undefined) break;
+      external = true;
+      at = command;
+      continue;
+    }
     if (tool === "direnv" && argv[at + 1] === "exec") {
       external = true;
       at += 3;
