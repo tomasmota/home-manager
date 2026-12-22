@@ -113,6 +113,7 @@ in {
       "rectangle"
       "bitwarden"
       "zed"
+      "fluidvoice"
     ];
     onActivation = {
       autoUpdate = true;
