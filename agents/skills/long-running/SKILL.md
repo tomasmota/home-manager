@@ -117,36 +117,15 @@ model's writes, a shutdown checkpoint, or process survival. No extension or
 background daemon is required. Other clients need their own verified startup
 loading mechanism; do not claim omp rules or Claude hook frontmatter are portable.
 
-## Delegation and boundaries
+## Research and topic boundaries
 
-Keep the main session available for conversation, judgment, and topic continuity.
-Delegate substantial, bounded execution rather than filling the parent with
-search results or disappearing into a lengthy investigation.
-
-- A request such as "figure out how X is done by looking around Confluence"
-  is a research assignment for a subagent, not a reason to perform the entire
-  search/read/synthesis loop in the parent. Scope only enough to give the worker
-  the question, relevant topic context, source boundaries, and expected result.
-  Use a research-capable worker with the Atlassian MCP, not a file-only scout.
-  Require a concise explanation with source links, evidence versus inference,
-  contradictions, and remaining gaps. Research is read-only; do not publish,
-  comment, or change shared systems.
-- Apply the same preference to substantial document/repository investigations
-  and implementation. Delegate meaningful bounded work; do not delegate quick
-  explanations, small known lookups, routine state updates, or trivial edits.
-  A supplied Confluence page needing one quick lookup is not the same as an
-  open-ended "look around Confluence" investigation.
-- Run genuinely independent work concurrently within runtime delegation limits;
-  do not invent extra workers or split trivial tasks to manufacture parallelism.
-  After launch, remain available for questions and decisions while useful work
-  can continue. Do not poll workers or duplicate their investigation. Wait only
-  when the next useful response depends on a result; never invent findings or
-  claim the requested work is complete while it is still running. If delegation
-  is unavailable, disclose that and use the permitted fallback.
-
-- Give workers the topic root, relevant absolute state paths, their bounded
-  mission, and exact constraints. They cannot rely on the parent's chat, briefs,
-  eval variables, or session-only tool handles.
+- Keep research read-only and within the permitted sources. Link findings to
+  their sources, distinguish evidence from inference, and flag contradictions
+  and remaining gaps.
+- Runtime rules govern delegation. If work is delegated, give each worker the
+  topic root, relevant context and absolute state paths, bounded assignment,
+  permitted sources, exact user constraints and expected evidence. Workers
+  cannot rely on the parent's chat, briefs, eval variables, or tool handles.
 - The parent owns shared context/task/decision updates. Workers return findings
   and proposed state deltas unless explicitly assigned exclusive ownership of
   named files. Reconcile their evidence before updating shared records; do not

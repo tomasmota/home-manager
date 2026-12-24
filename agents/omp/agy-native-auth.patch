@@ -38,11 +38,11 @@
 +		credentialVersion: nativeAuth ? undefined : agyCredentialVersion(options.apiKey),
 +		nativeAuth,
  	};
- 	const sessions = options.providerSessionState;
- 	const key = sessionKey(options.sessionId ?? "default");
+ 	if (options.oneOff) {
+ 		const host = new AgyHost();
 --- a/packages/ai/src/providers/antigravity-cli/host.ts
 +++ b/packages/ai/src/providers/antigravity-cli/host.ts
-@@ -84,6 +84,8 @@
+@@ -87,6 +87,8 @@
  	signal?: AbortSignal;
  	/** Non-secret credential revision; a changed revision restarts agy's native token cache. */
  	credentialVersion?: string;
@@ -51,7 +51,7 @@
  }
  
  /** ACP operations required by the host; injectable without module or environment mutation. */
-@@ -109,6 +111,8 @@
+@@ -112,6 +114,8 @@
  /** Arguments for the production transport or an isolated test transport. */
  export interface AgyTransportOptions {
  	geminiDir: string;
@@ -60,7 +60,7 @@
  	cwd: string;
  	tools: readonly McpToolDefinition[];
  	signal: AbortSignal;
-@@ -140,6 +144,7 @@
+@@ -150,6 +154,7 @@
  	token: object;
  	toolsKey: string;
  	credentialVersion?: string;
@@ -68,17 +68,17 @@
  	tools: ReadonlyMap<string, McpToolDefinition>;
  	cwd: string;
  	onClosed(): void;
-@@ -294,7 +299,8 @@
+@@ -324,7 +329,8 @@
  			const systemKey = system;
  			const agy = this.#process;
  			const processMoves = !agy || agy.toolsKey !== toolsKey || agy.cwd !== cwd;
 -			const credentialChanged = agy?.credentialVersion !== options.credentialVersion;
 +			const nativeAuth = options.nativeAuth === true;
 +			const credentialChanged = agy?.credentialVersion !== options.credentialVersion || agy?.nativeAuth !== nativeAuth;
- 			const reattached = !this.#ledger && this.#reattach(context.messages);
+ 			const reattached = !this.#ledger ? this.#reattach(context.messages) : undefined;
  			let plan = planTurn(context.messages, this.#ledger);
  			if (reattached && plan.kind === "resume") {
-@@ -326,7 +332,7 @@
+@@ -369,7 +375,7 @@
  					this.#detach(pending);
  					if (pending.drain) await this.#setup(pending.drain);
  				}
@@ -87,7 +87,7 @@
  			}
  			let loadId: string | undefined;
  			if (plan.kind === "resume") {
-@@ -351,7 +357,7 @@
+@@ -394,7 +400,7 @@
  					if (step.controller.signal.aborted) throw error;
  					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
  					this.#stopProcess();
@@ -96,7 +96,7 @@
  					plan = { kind: "fresh", replay: [...context.messages] };
  				}
  			}
-@@ -482,6 +488,7 @@
+@@ -546,6 +552,7 @@
  		cwd: string,
  		step: ActiveStep,
  		credentialVersion: string | undefined,
@@ -104,7 +104,7 @@
  	): Promise<void> {
  		const detached = this.#pending?.state === "detached" ? this.#pending : undefined;
  		const ledger = this.#ledger;
-@@ -493,6 +500,7 @@
+@@ -557,6 +564,7 @@
  		const token = {};
  		const starting = this.#options.startTransport({
  			geminiDir: this.#geminiDir,
@@ -112,7 +112,7 @@
  			cwd,
  			tools,
  			signal: step.controller.signal,
-@@ -527,6 +535,7 @@
+@@ -591,6 +599,7 @@
  			token,
  			toolsKey,
  			credentialVersion,
@@ -120,7 +120,7 @@
  			tools: new Map(tools.map(tool => [tool.name, tool])),
  			cwd,
  			onClosed: () => {
-@@ -1125,6 +1134,7 @@
+@@ -1198,6 +1207,7 @@
  			binary,
  			agent: AGENT_NAME,
  			geminiDir: options.geminiDir,

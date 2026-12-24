@@ -1,0 +1,137 @@
+:scope[data-slot="statusbar.widget"], .hp-strip {
+	display: flex;
+	align-items: center;
+	flex-shrink: 0;
+}
+.hp-strip { user-select: none; }
+.hp-slot {
+	position: relative;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	gap: 3px;
+	flex: none;
+	width: 34px;
+	height: 22px;
+	padding: 0;
+	border: none;
+	border-radius: var(--r-chip);
+	background: transparent;
+	color: var(--t2);
+	cursor: pointer;
+	transition: background-color 90ms, color 90ms;
+}
+.hp-slot > * { pointer-events: none; }
+.hp-arrow, .hp-arrow .ico { width: 15px; height: 15px; }
+.hp-slot.hp-empty { color: var(--t4); }
+.hp-slot:hover { background: var(--fill-3); color: var(--t1); }
+.hp-slot.hp-current {
+	background: var(--accent-tint);
+	color: var(--accent-ink);
+	box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.hp-slot.hp-current:hover { background: var(--accent-tint-strong); }
+.hp-slot:active, .hp-slot.hp-current:active { background: var(--fill-4); }
+.hp-slot:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
+.hp-slot.hp-fresh::after {
+	content: "";
+	position: absolute;
+	bottom: 1px;
+	left: 10px;
+	right: 10px;
+	height: 2px;
+	border-radius: 1px;
+	background: var(--accent);
+	pointer-events: none;
+}
+
+/* The indicator keeps its footprint; shape distinguishes states as well as color. */
+.hp-dot {
+	flex: none;
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: var(--t3);
+}
+.hp-empty .hp-dot { background: transparent; box-shadow: inset 0 0 0 1px var(--t4); }
+.hp-working .hp-dot { background: var(--live); box-shadow: 0 0 0 2px var(--live-tint); }
+.hp-waiting_input .hp-dot { background: var(--warn); border-radius: 1px; transform: rotate(45deg); }
+.hp-failed .hp-dot { background: var(--bad); border-radius: 1px; }
+.hp-working .hp-state { color: var(--live-ink); }
+.hp-waiting_input .hp-state { color: var(--warn-ink); }
+.hp-failed .hp-state { color: var(--bad-ink); }
+
+/* A separate window mount cannot anchor to a widget node. Leave the bar clear. */
+:scope[data-slot="overlay.panel"] {
+	position: absolute;
+	top: auto;
+	right: auto;
+	bottom: 40px;
+	left: 12px;
+	width: min(352px, calc(100vw - 24px));
+	pointer-events: none;
+}
+.hp-preview {
+	box-sizing: border-box;
+	max-height: calc(100vh - 52px);
+	overflow: hidden;
+	padding: 14px 16px;
+	border-radius: var(--r-panel);
+	background: var(--pop-fill);
+	backdrop-filter: var(--pop-filter);
+	box-shadow: inset 0 0 0 1px var(--l3), 0 8px 26px -6px light-dark(#0003, #0009);
+	font: 400 13px/18px var(--sans);
+	color: var(--t1);
+	user-select: none;
+	transition: opacity 90ms var(--out);
+	@starting-style { opacity: 0; }
+}
+.hp-path, .hp-meta {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	white-space: nowrap;
+	color: var(--t2);
+	font: 500 11.5px/16px var(--sans);
+}
+.hp-position {
+	flex: none;
+	margin-right: 4px;
+	padding: 1px 6px;
+	border-radius: var(--r-chip);
+	background: var(--fill-2);
+	box-shadow: inset 0 0 0 1px var(--l2), 0 1px 0 var(--l2);
+	font: 600 12px/18px var(--mono);
+	color: var(--t1);
+}
+.hp-folder, .hp-folder .ico { flex: none; width: 13px; height: 13px; }
+.hp-project, .hp-age {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.hp-project { flex: 1; -stencil-ellipsis-at: middle; }
+.hp-here, .hp-new {
+	display: none;
+	flex: none;
+	font: 600 11px/16px var(--sans);
+	color: var(--accent-ink);
+}
+.hp-new { padding: 1px 6px; border-radius: var(--r-chip); background: var(--accent-tint); }
+.hp-current .hp-here, .hp-fresh .hp-new { display: block; }
+.hp-title {
+	overflow: hidden;
+	overflow-wrap: anywhere;
+	white-space: normal;
+	margin-top: 9px;
+	font: 640 15px/19px var(--sans);
+	letter-spacing: -.2px;
+	line-clamp: 3;
+}
+.hp-meta { margin-top: 11px; gap: 7px; }
+.hp-age { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--t3); }
+@media (max-height: 280px) {
+	.hp-preview { padding: 10px 12px; }
+	.hp-title { line-clamp: 1; margin-top: 5px; }
+	.hp-meta { margin-top: 6px; }
+}

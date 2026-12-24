@@ -1,0 +1,177 @@
+.wl {
+	container: work-links / inline-size;
+	width: 100%;
+	min-width: 0;
+	margin: 4px 0;
+	border-top: 1px solid var(--l2);
+	font: 450 13px/18px var(--sans);
+	color: var(--t1);
+	font-variant-numeric: tabular-nums;
+}
+.wl-head, .wl-summary, .wl-pair, .wl-line, .wl-tail, .wl-tools, .wl-checks {
+	display: flex;
+	align-items: center;
+	min-width: 0;
+}
+.wl-head {
+	min-height: 41px;
+	gap: 12px;
+	padding: 5px 0 3px 4px;
+	white-space: nowrap;
+}
+.wl-summary { flex: 1; }
+.wl-pair { gap: 10px; }
+/* Let the project name elide in the middle before a status loses its meaning. */
+.wl-summary .wl-pair:has(.wl-ticket) { flex-shrink: 0; max-width: 190px; }
+.wl-summary .wl-pair + .wl-pair {
+	padding-left: 16px;
+	margin-left: 16px;
+	border-left: 1px solid var(--l3);
+}
+.wl .wl-action, .wl .wl-link {
+	display: block;
+	flex: 0 0 auto;
+	min-width: 0;
+	min-height: 0;
+	height: auto;
+	padding: 0;
+	border: 0;
+	background: transparent;
+	box-shadow: none;
+	white-space: nowrap;
+	text-align: left;
+	font: 600 13px/18px var(--sans);
+	letter-spacing: -.12px;
+	color: var(--accent-ink);
+	transition: color 100ms, background-color 100ms;
+}
+.wl .wl-link { flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; -stencil-ellipsis-at: middle; }
+.wl button.wl-link:hover { color: var(--t1); text-decoration: underline; }
+.wl button:focus-visible { box-shadow: 0 0 0 2px var(--accent-ring); }
+.wl .wl-ticket { position: relative; padding-left: 19px; flex-shrink: 0; }
+.wl-ticket::before {
+	content: "";
+	position: absolute;
+	width: 9px;
+	height: 9px;
+	left: 2px;
+	top: 4.5px;
+	border-radius: 1.5px;
+	transform: rotate(45deg);
+	background: var(--accent);
+}
+.wl-state, .wl-title {
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+.wl-state { position: relative; font-weight: 500; }
+.wl-muted { color: var(--t2); font-weight: 400; }
+.wl-good { color: var(--ok-ink); }
+.wl-pending, .wl-error { color: var(--warn-ink); }
+.wl-info { color: var(--accent-ink); }
+.wl-bad { color: var(--bad-ink); }
+.wl-dot { flex-shrink: 0; max-width: 145px; padding-left: 13px; }
+.wl-dot::before {
+	content: "";
+	position: absolute;
+	left: 0;
+	top: 6px;
+	width: 6px;
+	height: 6px;
+	border-radius: 50%;
+	background: currentColor;
+}
+.wl-count { display: none; flex: none; margin-left: 12px; color: var(--t2); }
+.wl-after-3 { display: block; }
+.wl-tail { flex: none; margin-left: auto; gap: 11px; color: var(--t3); font: 450 12px/18px var(--sans); }
+.wl .wl-action {
+	position: relative;
+	padding: 4px 8px;
+	border-radius: 7px;
+	color: var(--t2);
+	font: 500 12.5px/18px var(--sans);
+}
+.wl .wl-action:hover { background: var(--fill-2); color: var(--t1); }
+.wl .wl-toggle { color: var(--t1); padding-right: 23px; }
+.wl-toggle::after {
+	content: "";
+	position: absolute;
+	top: 8px;
+	right: 8px;
+	width: 7px;
+	height: 7px;
+	border-right: 1.5px solid var(--t2);
+	border-bottom: 1.5px solid var(--t2);
+	transform: rotate(45deg);
+}
+.wl-expanded .wl-toggle::after { top: 11px; transform: rotate(225deg); }
+
+/* The evidence panel is one surface. Keep controls in reach while rows scroll. */
+.wl-expanded {
+	margin: 5px 0 8px;
+	border: 1px solid var(--l2);
+	border-radius: 14px;
+	background: var(--bg-4);
+	overflow: hidden;
+}
+.wl-expanded .wl-head { padding: 7px 8px; border-bottom: 1px solid var(--l2); }
+.wl-tools { flex-wrap: wrap; gap: 3px; }
+.wl .wl-draft { margin-left: 5px; background: var(--accent-tint); color: var(--accent-ink); font-weight: 550; }
+.wl .wl-draft:hover { background: var(--accent-tint-strong); color: var(--accent-ink); }
+.wl-entry { padding: 9px 13px 10px 16px; }
+.wl-entry + .wl-entry { border-top: 1px solid var(--l1); }
+.wl-line { gap: 14px; }
+.wl-line .wl-pair { max-width: 64%; }
+.wl-title { color: var(--t2); flex: 1; }
+.wl .wl-unpin-ticket, .wl .wl-unpin-mr {
+	margin-left: auto;
+	padding: 1px 5px;
+	font: 400 16px/18px var(--sans);
+	color: var(--t3);
+}
+.wl-comment {
+	margin: 6px 12px 0 4px;
+	border-left: 2px solid var(--accent-border);
+	padding-left: 12px;
+	font: 400 12.5px/18px var(--sans);
+	color: var(--t2);
+	overflow: hidden;
+	overflow-wrap: anywhere;
+	line-clamp: 2;
+}
+.wl-caption { margin-right: 10px; color: var(--t3); font-weight: 550; }
+.wl-checks { flex-wrap: wrap; column-gap: 16px; margin-top: 3px; }
+.wl-checks, .wl-error, .wl .wl-pipeline { font: 450 12px/17px var(--sans); }
+.wl-approvals, .wl .wl-pipeline { color: var(--t2); }
+.wl .wl-pipeline:hover { color: var(--accent-ink); }
+.wl-search-error { display: block; padding: 8px 16px; }
+
+@container work-links (width < 690px) {
+	.wl-summary .wl-pair:nth-child(3), .wl-after-3 { display: none; }
+	.wl-after-2 { display: block; }
+	.wl-summary .wl-pair + .wl-pair { margin-left: 10px; padding-left: 10px; }
+}
+@container work-links (width < 620px) {
+	.wl-line { flex-wrap: wrap; gap: 3px 8px; }
+	.wl-line .wl-pair { max-width: calc(100% - 32px); }
+	.wl-title { order: 1; flex-basis: 100%; }
+}
+@container work-links (width < 540px) {
+	.wl-pair, .wl-tail { gap: 7px; }
+	.wl-head { gap: 6px; }
+	.wl-tools { gap: 0; }
+	.wl .wl-draft { margin-left: 0; }
+}
+@container work-links (width < 460px) {
+	.wl-summary .wl-pair:nth-child(2), .wl-after-2 { display: none; }
+	.wl-summary .wl-pair:has(.wl-ticket) { flex-shrink: 1; }
+	.wl-after-1 { display: block; }
+}
+@container work-links (width < 320px) {
+	.wl .wl-toggle { width: 26px; padding: 4px 0; color: transparent; overflow: hidden; }
+	.wl-tools .wl-action { font-size: 12px; padding: 3px 5px; }
+	.wl-entry { padding: 8px 10px; }
+	.wl .wl-ticket { flex-shrink: 1; }
+}

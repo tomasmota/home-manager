@@ -33,6 +33,7 @@
   labels = ["tern-pilot-daemon"];
   # Window plugins that tern-settings-apply links into Tern's plugin directory.
   windowPlugins = {
+    harpoon = "${home}/.config/home-manager/darwin/tern/harpoon";
     omp-status = "${home}/.config/home-manager/darwin/tern/omp-status";
     session-navigation = ./tern/session-navigation;
     tern-ui = "${home}/.config/home-manager/darwin/tern/tern-ui";
@@ -40,7 +41,16 @@
   keyboardConfig = {
     keymap = "tmux";
     keymap_prefix = "ctrl+space";
+    option_as_alt = "left";
     keybinds = {
+      "shift" = "plugin.harpoon.tap";
+      "alt+e" = "plugin.harpoon.show";
+      # Preserve native canvas and editor actions when they apply.
+      "alt+a" = ["canvas.align_left" "plugin.harpoon.place"];
+      "alt+h" = ["canvas.align_center" "plugin.harpoon.h"];
+      "alt+j" = "plugin.harpoon.j";
+      "alt+k" = ["lsp_hover" "disasm.stack_frame" "plugin.harpoon.k"];
+      "alt+l" = "plugin.harpoon.l";
       "ctrl+space>1" = "goto_tab:1";
       "ctrl+space>2" = "goto_tab:2";
       "ctrl+space>3" = "goto_tab:3";
@@ -72,6 +82,7 @@
   # Chords earlier builds managed; applySettings removes them when they still
   # hold that action, so a rebind does not leave the old chord working.
   retiredKeybinds = {
+    "alt" = "plugin.harpoon.show";
     "ctrl+space>(" = "plugin.session-navigation.prev";
     "ctrl+space>)" = "plugin.session-navigation.next";
   };

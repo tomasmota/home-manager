@@ -39,6 +39,8 @@ testing follows the [native rules](RULES.md).
 [`tern-ui`](../skills/tern-ui/SKILL.md) builds task-specific live panes with a
 file-backed wait relay and confirmed direct actions; it needs no omp extension.
 
+In native Tern chats, [work links](work-links.ts) pin the first clear Jira key and related GitLab MRs above the prompt, refreshing while visible. `/work` edits this conversation’s links, `/work clear` removes them, and **Draft Jira update** adds text to the prompt without posting.
+
 `/long-running [topic or workspace]` uses [`long-running`](../skills/long-running/SKILL.md)
 for ongoing file-backed context and proactive local updates. A topic-local
 `.omp/RULES.md` restores the protocol on new/reset sessions; briefs remain
@@ -178,7 +180,7 @@ Regression checks with Node 24 and `shfmt` on `PATH`: `node --test agents/omp/gu
 
 ## Session reference
 
-[`session-id.ts`](session-id.ts) makes `/sid` or `Alt+Shift+S` copy the absolute transcript path, which an agent can read directly or pass as `seance`'s `sourceSession` from any project on this machine. For a readable thread, run `omp render "<copied-path>" --plain`; the same path also works with `omp --resume`.
+[`session-id.ts`](session-id.ts) makes `/sid` or `Alt+Shift+S` copy the saved transcript's absolute path. Use it with `await archive.transcript("<copied-path>")` in Eval, `omp render "<copied-path>" --plain` or `omp --resume "<copied-path>"`.
 
 ## MCP context
 

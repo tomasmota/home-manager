@@ -1,0 +1,6 @@
+{"dir":"out","verb":"o","body":{"id":"chat","role":"omp.session","title":"Review","closable":true,"listen":false}}
+{"dir":"out","verb":"f","body":{"sf":"chat","s":1,"ops":[["add","main","chat",null,{"id":"main","k":"col","c":[{"id":"reply","k":"col","p":{"chatPart":"reply"},"c":[{"id":"body","k":"md","p":{"text":"First conversation"}}]}]}]]}}
+{"dir":"out","verb":"f","body":{"sf":"chat","s":2,"ops":[["text","body","replace","Second conversation"]]}}
+{"dir":"out","verb":"f","body":{"sf":"chat","s":3,"ops":[["text","body","replace","Third conversation"]]}}
+{"dir":"out","verb":"f","body":{"sf":"chat","s":4,"ops":[["text","body","replace","Fourth conversation"]]}}
+{"dir":"out","verb":"f","body":{"sf":"chat","s":5,"ops":[["text","body","replace","Fifth conversation"]]}}

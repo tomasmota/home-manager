@@ -37,18 +37,30 @@ class BoardCases(unittest.TestCase):
 
     def test_pagination_keeps_every_open_mr(self):
         batches = [[row(iid) for iid in range(1, app.PER_PAGE + 1)], [row(99)]]
-        with patch.object(app, "glab", side_effect=batches):
+        with patch.object(app.work, "glab", side_effect=batches):
             result = app.list_rows()
         self.assertEqual([item["iid"] for item in result], list(range(1, app.PER_PAGE + 1)) + [99])
 
     def test_failed_detail_remains_visible_with_author_and_blocks_merge(self):
-        with patch.object(app, "glab", side_effect=RuntimeError("detail unavailable")):
-            item = app._item(row(7))
+        with patch.object(app.work, "glab", side_effect=app.work.ReadError("detail unavailable")):
+            item = app.work.merge_request(row(7))
         self.assertEqual(item["ref"], "team/app!7")
         self.assertEqual(item["author"], "Ada Example")
         self.assertEqual(item["title"], "Improve service 7")
-        self.assertIn("detail unavailable", app.blockers(item))
-        self.assertEqual(app._state(item)[0], "unknown")
+        self.assertIn("detail unavailable", app.work.blockers(item))
+        self.assertEqual(app.work.state(item)[0], "unknown")
+
+    def test_ticket_title_uses_only_the_rendered_title_link(self):
+        ticket = "https://demo.atlassian.net/browse/EX-1"
+        detail = {**row(2), "title": "EX-1: improve service",
+                  "title_html": f'<a href="{ticket}">EX-1</a>: improve service',
+                  "description_html": '<a href="https://elsewhere.test/browse/EX-1">EX-1</a>'}
+        with patch.object(app.work, "glab", side_effect=[detail, {"approved_by": [], "approvals_required": 1}]):
+            item = app.work.merge_request(row(2))
+        self.assertEqual(app._ticket_link(item), ("EX-1", ticket))
+        with patch.object(app, "_titles", {}), patch.object(app.work, "Atlassian") as client:
+            client.return_value.call.return_value = {"issues": [{"key": "EX-1", "fields": {"summary": "Example"}}]}
+            self.assertEqual(app._ticket_titles([item]), ({"EX-1": "Example"}, None))
 
     def test_overlapping_lists_keep_all_rows_without_duplicate_detail_fetches(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -57,7 +69,7 @@ class BoardCases(unittest.TestCase):
             (config / "mr-board.json").write_text(json.dumps({"group": "team", "label": "Team"}))
             with patch.dict(os.environ, {"XDG_CONFIG_HOME": directory}), \
                     patch.object(app, "list_rows", side_effect=[[row(1)], [row(1), row(2)]]), \
-                    patch.object(app, "_item", side_effect=app._blank) as details, \
+                    patch.object(app.work, "merge_request", side_effect=app.work.empty_mr) as details, \
                     patch.object(app, "_ticket_titles", return_value=({}, None)):
                 data = app.fetch()
         self.assertEqual([item["iid"] for item in data["mrs"]], [1])

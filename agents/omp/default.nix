@@ -20,6 +20,33 @@
   # can compare them with the installed files.
   managed = import ./managed.nix {inherit pkgs;};
 
+  lsp = let
+    # omp replaces marker lists wholesale. Extend the pin with file globs so
+    # nested source trees activate on demand without warming every Git repo.
+    defaults = builtins.fromJSON (builtins.readFile "${omp}/packages/coding-agent/src/lsp/defaults.json");
+    withSources = server: extraTypes: let
+      fileTypes = server.fileTypes ++ extraTypes;
+    in {
+      inherit fileTypes;
+      rootMarkers = lib.unique (server.rootMarkers ++ map (ext: "*${ext}") fileTypes);
+    };
+  in {
+    servers = {
+      pyright = withSources defaults.pyright [];
+      # omp selects exactly one based on the project's resolved tsc.
+      typescript-native = withSources defaults.typescript-native [".mts" ".cts"];
+      typescript-language-server = withSources defaults.typescript-language-server [".mts" ".cts"];
+      terraformls =
+        withSources defaults.terraformls [".tofu"]
+        // {
+          command = "tofu-ls";
+          languageId = "terraform";
+        };
+      gopls.rootMarkers = defaults.gopls.rootMarkers ++ ["*.go"];
+      yamlls = withSources defaults.yamlls [];
+    };
+  };
+
   models.providers = {
     antigravity-cli.auth = "none";
 
@@ -164,6 +191,7 @@
     features.unexpectedStopDetection = "smart";
     hideThinkingBlock = true;
     compaction.keepRecentTokens = 12000;
+    display.collapseCompacted = false;
     theme.dark = "dark-catppuccin";
 
     statusLine = {
@@ -235,24 +263,26 @@
       };
   };
 
-  ompUnwrapped = omp.packages.${system}.default.overrideAttrs (old: {
-    patches = (old.patches or []) ++ [./agy-native-auth.patch ./context-tokens.patch];
-    doCheck = true;
-    checkPhase = ''
-      runHook preCheck
-      cp ${agyCredentialTest} packages/ai/test/antigravity-cli-credentials.test.ts
-      bun test ./packages/ai/test/antigravity-cli-credentials.test.ts \
-        ./packages/ai/test/antigravity-cli-host.test.ts
-      bun test ./packages/coding-agent/test/ui/status/composer-facts.test.ts \
-        ./packages/coding-agent/test/ui/status/native-bar.test.tsx
-      runHook postCheck
-    '';
-  } // lib.optionalAttrs ((omp.rev or null) == "13399202cdaf91debacf2ba704be7472c1a0daba") {
-    bunDeps = pkgs.symlinkJoin {
-      name = "omp-bun-cache";
-      paths = [old.bunDeps extraBunDeps];
-    };
-  });
+  ompUnwrapped = omp.packages.${system}.default.overrideAttrs (old:
+    {
+      patches = (old.patches or []) ++ [./agy-native-auth.patch ./context-tokens.patch];
+      doCheck = true;
+      checkPhase = ''
+        runHook preCheck
+        cp ${agyCredentialTest} packages/ai/test/antigravity-cli-credentials.test.ts
+        bun test ./packages/ai/test/antigravity-cli-credentials.test.ts \
+          ./packages/ai/test/antigravity-cli-host.test.ts
+        bun test ./packages/coding-agent/test/ui/status/composer-facts.test.ts \
+          ./packages/coding-agent/test/ui/status/native-bar.test.tsx
+        runHook postCheck
+      '';
+    }
+    // lib.optionalAttrs ((omp.rev or null) == "13399202cdaf91debacf2ba704be7472c1a0daba") {
+      bunDeps = pkgs.symlinkJoin {
+        name = "omp-bun-cache";
+        paths = [old.bunDeps extraBunDeps];
+      };
+    });
 
   # Autoload the pinned completion without starting omp in every shell.
   ompZshCompletion = pkgs.runCommand "omp-zsh-completion" {} ''
@@ -270,7 +300,15 @@ in {
   };
 
   home = {
-    packages = [ompZshCompletion];
+    packages = with pkgs; [
+      ompZshCompletion
+      pyright
+      typescript
+      typescript-language-server
+      tofu-ls
+      gopls
+      yaml-language-server
+    ];
 
     # Replaces upstream's whole-file copy of `settings` with the merge above.
     activation.ompConfig = lib.mkForce (lib.hm.dag.entryAfter ["writeBoundary"] ''
@@ -286,6 +324,7 @@ in {
     '';
 
     file = {
+      ".omp/agent/lsp.json".text = builtins.toJSON lsp;
       ".omp/agent/models.yml".source = yaml.generate "omp-models.yml" models;
       ".omp/agent/RULES.md".source = config.lib.file.mkOutOfStoreSymlink "${ompDir}/RULES.md";
       ".omp/agent/google-developer-knowledge.mjs".source =

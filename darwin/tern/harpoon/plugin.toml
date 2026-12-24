@@ -1,0 +1,19 @@
+schema = 1
+id = "harpoon"
+name = "Harpoon"
+version = "0.2.0"
+description = "Four fixed directions for live conversations. Tap Shift, then an arrow, or use the widget bar."
+icon = "layers"
+window = "window.luau"
+
+[ui.main]
+entry = "ui.luau"
+styles = ["harpoon.css"]
+
+[ui.widget]
+entry = "widget.luau"
+styles = ["widget.css"]
+
+[ui.preview]
+entry = "preview.luau"
+styles = ["widget.css"]

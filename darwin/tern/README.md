@@ -90,6 +90,10 @@ every session most recently used first and filters as you type.
 `tern-settings-apply` links it into Tern's plugin directory; reload with
 `tern plugin reload`, without restarting the daemon.
 
+- [Harpoon](harpoon): tap `Shift`, then an arrow or `H/J/K/L` (left/down/up/right); tap `Shift` again for the previous chat or `Esc` to cancel. Hover the widget bar arrows to preview or click to jump.
+- The first four live chats keep their directions across sessions and plugin reloads; closing one frees only its spot. `Left Option+A` then a direction places the current chat there, swapping an existing assignment or replacing it if the current chat is unassigned.
+- Only left Option sends Alt (`Alt+E` opens Harpoon, `Alt+H/J/K/L` jump directly); right Option stays free for dictation.
+
 `Ctrl+Space m` (palette: **MR board**) opens the MR board beside the focused pane, or focuses it when open; `q` closes it.
 The [`tern-ui`](tern-ui) window plugin runs its [standing board](tern-ui/mr-board.py) in place using the [tern-ui skill](../../agents/skills/tern-ui/SKILL.md)'s runtime; edits apply on the next open.
 The optional `group` and `label` in `~/.config/tern-ui/mr-board.json` add all open group MRs below authored MRs; ticket titles reuse omp's Atlassian MCP sign-in read-only and pause while that token is expired.

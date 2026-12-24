@@ -1,0 +1,93 @@
+# All five conversations share a generated title. Explicit tab names win
+# across session switches, including a rename after the card was assigned.
+ready
+confirm-close never
+rename "Node upgrades"
+surface-play tests/chats.jsonl until 1
+tab new
+surface-play tests/chats.jsonl until 2
+session new other
+surface-play tests/chats.jsonl until 3
+tab new
+surface-play tests/chats.jsonl until 4
+plugins run plugin.harpoon.tap
+expect-node ".hp-panel"
+expect-node ".hp-card.hp-H[title='Node upgrades']"
+key ArrowDown
+plugins expect "Second conversation"
+# The `rename` harness command waits for a shell prompt. Use the actual
+# rename field while the agent owns the pane.
+plugins run rename_tab
+expect-node ".tn-rename-in"
+key Meta+a
+type "Review & rollout"
+key Enter
+plugins run plugin.harpoon.show
+expect-node ".hp-card.hp-J[title='Review & rollout']"
+key Escape
+tab new
+surface-play tests/chats.jsonl until 5
+
+# A fifth chat stays reachable by Back without stealing a direction.
+plugins run plugin.harpoon.tap
+plugins run plugin.harpoon.tap
+plugins expect "Second conversation"
+plugins run plugin.harpoon.tap
+plugins run plugin.harpoon.tap
+plugins expect "Fifth conversation"
+plugins run plugin.harpoon.show
+key ArrowLeft
+plugins expect "First conversation"
+plugins run plugin.harpoon.show
+key j
+plugins expect "Second conversation"
+plugins run plugin.harpoon.show
+key ArrowRight
+plugins expect "Fourth conversation"
+plugins run plugin.harpoon.show
+key ArrowUp
+plugins expect "Third conversation"
+
+# Moving an assigned chat swaps two directions. Cancelling leaves them put.
+plugins run plugin.harpoon.place
+expect-node ".hp-assigning"
+key Escape
+plugins run plugin.harpoon.l
+plugins expect "Fourth conversation"
+plugins run plugin.harpoon.show
+key a
+expect-node ".hp-assigning"
+key ArrowUp
+plugins run plugin.harpoon.l
+plugins expect "Third conversation"
+plugins run plugin.harpoon.k
+plugins expect "Fourth conversation"
+
+# A new assignment replaces only the chosen chat, not its running pane.
+plugins run plugin.harpoon.j
+plugins expect "Second conversation"
+plugins run next_tab
+plugins expect "Fifth conversation"
+plugins run plugin.harpoon.place
+key ArrowDown
+plugins run plugin.harpoon.tap
+plugins run plugin.harpoon.tap
+plugins expect "Second conversation"
+plugins run plugin.harpoon.j
+plugins expect "Fifth conversation"
+
+# Closing a chat frees only its spot. `close` waits for a shell prompt, which
+# a replayed chat never emits. The widget and popup must agree on the gap.
+plugins run plugin.harpoon.l
+plugins expect "Third conversation"
+plugins run close_pane
+expect-node ".hp-slot.hp-L.hp-empty"
+click ".hp-slot.hp-L"
+expect-node ".hp-card.hp-L.hp-empty"
+key Escape
+click ".hp-slot.hp-K"
+plugins expect "Fourth conversation"
+click ".hp-slot.hp-H"
+plugins expect "First conversation"
+plugins run plugin.harpoon.j
+plugins expect "Fifth conversation"

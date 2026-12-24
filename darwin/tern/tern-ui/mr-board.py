@@ -18,18 +18,14 @@ The optional group/label live in $XDG_CONFIG_HOME/tern-ui/mr-board.json.
 from __future__ import annotations
 
 import hashlib
-import html
+import importlib.util
 import json
 import os
 import re
-import shutil
-import sqlite3
 import time
-import urllib.request
 import webbrowser
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -37,18 +33,17 @@ from urllib.parse import quote, urlsplit
 
 from tern_sdk import ui
 
-from ternui import Board, command_json
+from ternui import Board
+
+# Imported boards (unlike scripts) need not have their own directory on sys.path.
+_spec = importlib.util.spec_from_file_location("work_data", Path(__file__).with_name("work_data.py"))
+work = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(work)
 
 LIST = "merge_requests"
 PER_PAGE = 50
-TICKET = re.compile(r"\b([A-Z][A-Z0-9]{1,9}-\d+)\b")
-# Jira links GitLab renders from ticket keys (its Jira integration), so no site URL lives here.
-JIRA_LINK = re.compile(r'href="(https?://[^"]*/browse/([A-Z][A-Z0-9]{1,9}-\d+)[^"]*)"')
-ACTIVE = {"running", "pending", "created", "scheduled", "preparing", "waiting_for_resource"}
 ACTIVE_POLL, IDLE_POLL = 15.0, 120.0
 STALE_DAYS = 7
-FAILED = {"failed", "canceled"}
-HARD_MERGE = {"conflict", "requested_changes"}
 BUCKETS = (("blocked", "needs attention", "warning"), ("ready", "ready", "success"),
            ("waiting", "waiting", "pending"), ("unknown", "unknown", "warning"))
 RANK = {bucket: rank for rank, (bucket, _, _) in enumerate(BUCKETS)}  # card and row order
@@ -65,30 +60,15 @@ CARD_STYLES = "\n".join(
                         ("warning", "--warn"), ("muted", "--t3"))
 )
 _repo_colors: dict[str, int] = {}
-# omp keeps its Atlassian MCP OAuth sign-in here. The board only reads the access
-# token and never refreshes it: omp owns the rotating refresh token, so titles pause
-# once the token expires until omp next uses an Atlassian tool.
-ATLASSIAN_MCP = "https://mcp.atlassian.com/v2/mcp"
-OMP_AUTH_DB = Path.home() / ".omp" / "agent" / "agent.db"
 TITLE_TTL = 3600.0
 _titles: dict[str, tuple[str | None, float]] = {}  # key -> (summary, monotonic fetch time)
-
-
-def glab(path: str) -> Any:
-    exe = shutil.which("glab")
-    if exe is None:
-        raise RuntimeError("glab not found on PATH")
-    try:
-        return command_json([exe, "api", "--method", "GET", path], timeout=90)
-    except Exception as exc:
-        raise RuntimeError(f"GET {path}: {exc}") from exc
 
 
 def list_rows(path: str = LIST, scope: str = "created_by_me") -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     page = 1
     while True:
-        batch = glab(
+        batch = work.glab(
             f"{path}?state=opened&scope={scope}&order_by=updated_at&sort=desc"
             f"&per_page={PER_PAGE}&page={page}"
         )
@@ -98,131 +78,6 @@ def list_rows(path: str = LIST, scope: str = "created_by_me") -> list[dict[str, 
         if len(batch) < PER_PAGE:
             return rows
         page += 1
-
-
-def _blank(row: dict[str, Any], error: str | None = None) -> dict[str, Any]:
-    refs = row.get("references")
-    full = refs.get("full") if isinstance(refs, dict) else None
-    return {
-        "ref": str(full or f"!{row.get('iid', '?')}"), "iid": row.get("iid"),
-        "title": str(row.get("title") or ""), "branch": str(row.get("source_branch") or ""),
-        "url": str(row.get("web_url") or ""), "state": str(row.get("state") or "unknown"),
-        "draft": bool(row.get("draft") or row.get("work_in_progress")),
-        "updated": str(row.get("updated_at") or ""),
-        "pipeline": None, "pipeline_url": None, "merge": "unknown", "sha": None,
-        "approvals": None, "required": None, "approval_error": None,
-        "conflicts": None, "threads": None, "error": error, "tickets": {},
-        "author": str((row.get("author") or {}).get("name") or
-                      (row.get("author") or {}).get("username") or "Unknown author"),
-    }
-
-
-def _item(row: dict[str, Any]) -> dict[str, Any]:
-    item = _blank(row)
-    pid, iid = row["project_id"], row["iid"]
-    try:
-        detail = glab(f"projects/{pid}/merge_requests/{iid}?render_html=true")
-        if not isinstance(detail, dict):
-            raise RuntimeError("unexpected merge request payload")
-    except Exception as exc:
-        item["error"] = item["approval_error"] = str(exc)
-        return item
-
-    refs = detail.get("references")
-    if isinstance(refs, dict) and refs.get("full"):
-        item["ref"] = str(refs["full"])
-    pipe = detail.get("head_pipeline") if isinstance(detail.get("head_pipeline"), dict) else {}
-    diff = detail.get("diff_refs") if isinstance(detail.get("diff_refs"), dict) else {}
-    item.update(
-        title=str(detail.get("title") or item["title"]),
-        branch=str(detail.get("source_branch") or item["branch"]),
-        url=str(detail.get("web_url") or item["url"]),
-        state=str(detail.get("state") or item["state"]),
-        draft=bool(detail.get("draft") or detail.get("work_in_progress")),
-        updated=str(detail.get("updated_at") or item["updated"]),
-        pipeline=pipe.get("status"),
-        pipeline_url=pipe.get("web_url"),
-        merge=detail.get("detailed_merge_status") or detail.get("merge_status") or "unknown",
-        sha=detail.get("sha") or diff.get("head_sha"),
-        conflicts=detail.get("has_conflicts"),
-        threads=detail.get("blocking_discussions_resolved"),
-    )
-    # Only the title names the MR's ticket: GitLab's Jira integration also links
-    # key-shaped prose in descriptions, such as the ACME challenge type DNS-01.
-    tickets: dict[str, str] = {}
-    for url, key in JIRA_LINK.findall(str(detail.get("title_html") or "")):
-        tickets.setdefault(key, html.unescape(url))
-    item["tickets"] = tickets
-    try:
-        data = glab(f"projects/{pid}/merge_requests/{iid}/approvals")
-        if not isinstance(data, dict) or not isinstance(data.get("approved_by"), list):
-            raise RuntimeError("unexpected approvals payload")
-        required = data.get("approvals_required")
-        if isinstance(required, bool) or not isinstance(required, (int, float)):
-            raise RuntimeError("approvals_required missing")
-        item.update(approvals=len(data["approved_by"]), required=int(required))
-    except Exception as exc:
-        item["approval_error"] = str(exc)
-    return item
-
-
-def _mcp_token() -> str:
-    try:
-        with closing(sqlite3.connect(f"{OMP_AUTH_DB.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
-            row = db.execute(
-                "SELECT data FROM auth_credentials WHERE provider = ? AND disabled_cause IS NULL"
-                " ORDER BY updated_at DESC LIMIT 1",
-                (f"mcp_oauth:profile:default:{ATLASSIAN_MCP}",)).fetchone()
-    except sqlite3.Error as exc:
-        raise RuntimeError(f"omp sign-in unreadable ({exc})") from None
-    data = json.loads(row[0]) if row else {}
-    if not data.get("access"):
-        raise RuntimeError("no Atlassian sign-in in omp")
-    if float(data.get("expires") or 0) / 1000 < time.time() + 60:
-        raise RuntimeError("omp's Atlassian sign-in expired; using any Atlassian tool in omp renews it")
-    return str(data["access"])
-
-
-def _mcp(token: str, body: dict[str, Any], session: str | None = None) -> tuple[Any, str | None]:
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
-               "Accept": "application/json, text/event-stream"}
-    if session:
-        headers["Mcp-Session-Id"] = session
-    request = urllib.request.Request(ATLASSIAN_MCP, data=json.dumps(body).encode(),
-                                     headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=30) as response:
-        text = response.read().decode()
-        session = response.headers.get("Mcp-Session-Id") or session
-    if "id" not in body:  # a notification has no reply
-        return None, session
-    # The reply is one server-sent event or plain JSON.
-    payload = next((line[5:] for line in text.splitlines() if line.startswith("data:")), text)
-    return json.loads(payload), session
-
-
-def _jira_summaries(site: str, keys: list[str]) -> dict[str, str]:
-    """Read-only JQL lookup; keys match TICKET, so they are safe inside the query."""
-    token = _mcp_token()
-    _, session = _mcp(token, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-        "protocolVersion": "2025-06-18", "capabilities": {},
-        "clientInfo": {"name": "tern-ui-mr-board", "version": "1"}}})
-    if not session:
-        raise RuntimeError("Atlassian MCP gave no session")
-    _mcp(token, {"jsonrpc": "2.0", "method": "notifications/initialized"}, session)
-    reply, _ = _mcp(token, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-        "name": "searchJiraIssuesUsingJql", "arguments": {
-            "cloudId": site, "jql": f"key in ({', '.join(keys)})", "fields": ["summary"],
-            "maxResults": len(keys), "responseFields": ["issues.key", "issues.fields.summary"]}}},
-        session)
-    result = reply.get("result") if isinstance(reply, dict) else None
-    content = (result or {}).get("content") or [{}]
-    text = str(content[0].get("text") or "")
-    if not result or result.get("isError"):
-        error = (reply or {}).get("error") or {}
-        raise RuntimeError(f"Jira lookup failed: {(text or error.get('message') or 'no result')[:200]}")
-    issues = (json.loads(text).get("data") or {}).get("issues") or []
-    return {str(issue["key"]): str(issue["fields"]["summary"]) for issue in issues
-            if isinstance(issue, dict) and (issue.get("fields") or {}).get("summary")}
 
 
 def _ticket_titles(items: list[dict[str, Any]]) -> tuple[dict[str, str], str | None]:
@@ -236,7 +91,7 @@ def _ticket_titles(items: list[dict[str, Any]]) -> tuple[dict[str, str], str | N
     error = None
     for site, keys in sites.items():
         try:
-            found = _jira_summaries(site, keys)
+            found = work.jira_summaries(site, keys)
         except Exception as exc:
             error = str(exc)
             continue
@@ -255,12 +110,12 @@ def fetch() -> dict[str, Any]:
     rows = {(row["project_id"], row["iid"]): row for row in mine + team}
     found: dict[tuple[int, int], dict[str, Any]] = {}
     with ThreadPoolExecutor(max_workers=6) as pool:
-        jobs = [(pool.submit(_item, row), identity, row) for identity, row in rows.items()]
+        jobs = [(pool.submit(work.merge_request, row), identity, row) for identity, row in rows.items()]
         for job, identity, row in jobs:
             try:
                 found[identity] = job.result()
             except Exception as exc:
-                found[identity] = _blank(row, str(exc))
+                found[identity] = work.empty_mr(row, str(exc))
     titles, title_error = _ticket_titles(list(found.values()))
     return {
         "mrs": [found[row["project_id"], row["iid"]] for row in mine],
@@ -271,7 +126,7 @@ def fetch() -> dict[str, Any]:
 
 
 def _ticket(title: str) -> str | None:
-    found = TICKET.search(title)
+    found = work.TICKET.search(title)
     return found.group(1) if found else None
 
 
@@ -306,28 +161,6 @@ def _project(item: dict[str, Any]) -> str:
 def _ref_text(item: dict[str, Any]) -> str | None:
     """`project !iid`, the reference this board shows; None until detail supplies the IID."""
     return f"{_project(item)} !{item['iid']}" if item["iid"] else None
-
-
-def blockers(item: dict[str, Any]) -> list[str]:
-    """Every reason a direct merge is unsafe or unknown."""
-    pipe = (item["pipeline"] or "").lower()
-    bad: list[str] = []
-    if item["error"]: bad.append("detail unavailable")
-    if item["state"] != "opened": bad.append(f"state {item['state']}")
-    if item["draft"]: bad.append("draft")
-    if not item["iid"]: bad.append("IID unknown")
-    if not item["sha"]: bad.append("head SHA unknown")
-    if item["conflicts"] is not False:
-        bad.append("conflict state unknown" if item["conflicts"] is None else "conflicts")
-    if item["threads"] is not True:
-        bad.append("threads unknown" if item["threads"] is None else "threads unresolved")
-    if pipe not in {"success", "skipped"}: bad.append(f"pipeline {pipe or 'unknown'}")
-    if item["merge"] != "mergeable": bad.append(f"merge status {item['merge'] or 'unknown'}")
-    if item["approvals"] is None: bad.append("approvals unknown")
-    elif item["required"] is None: bad.append("required approvals unknown")
-    elif item["approvals"] < item["required"]:
-        bad.append(f"approvals {item['approvals']}/{item['required']}")
-    return bad
 
 
 def changes(old: Any, new: Any) -> list[dict[str, Any]]:
@@ -369,9 +202,9 @@ def _reasons(item: dict[str, Any]) -> list[tuple[str, str]]:
         reasons.append(("draft", "muted"))
     if not pipe:
         reasons.append(("pipeline unknown", "warning"))
-    elif pipe in FAILED:
+    elif pipe in work.FAILED:
         reasons.append((_ci(item), "error"))
-    elif pipe in ACTIVE:
+    elif pipe in work.ACTIVE:
         reasons.append((_ci(item), "info"))
     if item["conflicts"] is not False:
         reasons.append(("conflicts" if item["conflicts"] else "conflicts unknown",
@@ -395,27 +228,11 @@ def _reasons(item: dict[str, Any]) -> list[tuple[str, str]]:
     return reasons
 
 
-def _state(item: dict[str, Any]) -> tuple[str, str, str]:
-    """Bucket, row label and tone: ready, blocked, waiting or unknown."""
-    if not blockers(item):
-        return "ready", "ready", "success"
-    pipe = (item["pipeline"] or "").lower()
-    if (pipe in FAILED or item["conflicts"] is True or item["threads"] is False
-            or item["merge"] in HARD_MERGE or item["state"] != "opened"):
-        tone = "error" if pipe in FAILED or item["conflicts"] is True else "warning"
-        return "blocked", "blocked", tone
-    if (item["error"] or not item["pipeline"] or item["merge"] == "unknown"
-            or item["approvals"] is None or item["required"] is None
-            or item["conflicts"] is None or item["threads"] is None or not item["sha"]):
-        return "unknown", "unknown", "warning"
-    return "waiting", "waiting", "pending"
-
-
 def _card_tone(items: list[dict[str, Any]]) -> str:
     """Do not paint a mixed card green while any MR still needs attention."""
     tones = []
     for item in items:
-        bucket = _state(item)[0]
+        bucket = work.state(item)[0]
         tones.append("error" if bucket == "blocked" else
                      "muted" if bucket == "unknown" or item["draft"] else
                      "warning" if bucket == "waiting" else "success")
@@ -429,12 +246,12 @@ def _order(item: dict[str, Any]) -> tuple[int, float]:
         updated = datetime.fromisoformat(str(item.get("updated") or "")).timestamp()
     except ValueError:
         updated = 0.0
-    return RANK[_state(item)[0]], -updated
+    return RANK[work.state(item)[0]], -updated
 
 
 def _state_node(item: dict[str, Any]) -> ui.Node:
     """Compact trailing marker at the row's right edge, after the growing title."""
-    bucket, label, tone = _state(item)
+    bucket, label, tone = work.state(item)
     if bucket == "ready":  # all clear: quiet text, not another filled badge
         return ui.row(ui.icon("check", tone="success"),
                       ui.text(label, tone="success"), gap="xs")
@@ -492,7 +309,7 @@ def _meta(item: dict[str, Any], key: str, *, author: bool = False) -> ui.Node:
             add("approvals", f"{have}/{need} approvals", "muted")
     if author and (days := _stale_days(str(item.get("updated") or ""))) is not None:
         add("updated", f"stale · {days}d", "muted")
-    if item["sha"] and not blockers(item):  # the exact revision a merge would be pinned to
+    if item["sha"] and not work.blockers(item):  # the exact revision a merge would be pinned to
         add("sha", item["sha"][:8], "dim")
     return ui.row(*parts, gap="xs", wrap=True, align="center", key=key)
 
@@ -523,12 +340,12 @@ def _ask(board: Board, item: dict[str, Any]) -> None:
         f"merge status: {item['merge']}; approvals: {approvals}; blocking threads: {threads}; "
         f"head SHA: {item['sha'] or 'unknown'}. What still blocks merge?",
         ref=item["ref"], branch=item["branch"], sha=item["sha"],
-        pipeline=item["pipeline"], merge_status=item["merge"], blockers=blockers(item),
+        pipeline=item["pipeline"], merge_status=item["merge"], blockers=work.blockers(item),
     )
 
 
 def _merge(board: Board, item: dict[str, Any]) -> None:
-    bad = blockers(item)
+    bad = work.blockers(item)
     if bad:
         board.notify("Not safe to merge", sub="; ".join(bad), tone="warning")
         return
@@ -550,7 +367,7 @@ def _menu(board: Board, item: dict[str, Any]) -> dict[str, Any]:
         entries["Open pipeline"] = lambda _event=None: _open(board, item["pipeline_url"])
     if item["branch"]:
         entries["Copy branch"] = lambda _event=None: _copy(board, item["branch"])
-    if not board.fixture and not blockers(item):
+    if not board.fixture and not work.blockers(item):
         entries["Merge (confirm)"] = lambda _event=None: _merge(board, item)
     return entries
 
@@ -584,7 +401,7 @@ def _row(board: Board, item: dict[str, Any], group: str, *, author: bool = False
 
 
 def _summary(items: list[dict[str, Any]]) -> ui.Node:
-    counts = Counter(_state(item)[0] for item in items)
+    counts = Counter(work.state(item)[0] for item in items)
     return ui.stats([
         {"label": label.capitalize(), "value": str(counts[bucket]), "tone": tone}
         for bucket, label, tone in BUCKETS
@@ -658,7 +475,7 @@ def view(board: Board) -> ui.Node:
 def every(data: Any) -> float:
     items = ((data.get("mrs") or []) + (data.get("group_mrs") or [])) if isinstance(data, dict) else []
     active = any(
-        (item.get("pipeline") or "").lower() in ACTIVE
+        (item.get("pipeline") or "").lower() in work.ACTIVE
         or item.get("merge") in {"checking", "approvals_syncing"}
         for item in items if isinstance(item, dict)
     )

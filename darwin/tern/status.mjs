@@ -8,6 +8,7 @@ import {createHash} from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {pathToFileURL} from "node:url";
+import {isDeepStrictEqual} from "node:util";
 
 // `launchctl print` output: only the job's own indent-one `state`/`pid` lines
 // and `arguments` block (nested `state =` lines are indent two and ignored).
@@ -155,8 +156,9 @@ function main(manifestFile) {
   say("\nTern settings (installed ~/Library/Application Support/Tern/settings.json)");
   try {
     const s = readJson(path.join(m.tern.configDir, "settings.json"));
-    const wrong = ["keymap", "keymap_prefix"].filter((k) => s[k] !== m.tern.settings[k]);
-    const binds = Object.entries(m.tern.settings.keybinds).filter(([k, v]) => s.keybinds?.[k] !== v).map(([k]) => k);
+    const wrong = ["keymap", "keymap_prefix", "option_as_alt"].filter((k) => s[k] !== m.tern.settings[k]);
+    const binds = Object.keys(m.tern.settings.keybinds)
+      .filter((k) => !isDeepStrictEqual(s.keybinds?.[k], m.tern.settings.keybinds[k]));
     for (const k of wrong) bad(`${k} differs from the build`);
     if (binds.length) bad(`${binds.length} managed keybindings differ or are missing: ${binds.join(", ")}`);
     if (wrong.length + binds.length === 0) ok(`${Object.keys(m.tern.settings.keybinds).length} managed keybindings match the build`);

@@ -1,0 +1,11 @@
+{
+  "compilerOptions": {
+    "module": "NodeNext",
+    "allowJs": true,
+    "checkJs": false,
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "typeAcquisition": { "enable": false },
+  "include": ["**/*.ts", "**/*.mjs"]
+}
