@@ -41,6 +41,8 @@ file-backed wait relay and confirmed direct actions; it needs no omp extension.
 
 In native Tern chats, [work links](work-links.ts) pin the first clear Jira key and related GitLab MRs above the prompt, refreshing while visible. `/work` edits this conversation’s links, `/work clear` removes them, and **Draft Jira update** adds text to the prompt without posting.
 
+[Aside](aside.ts) collects independent ideas above the native composer. `/aside` toggles the list, `/aside 3` inserts a reference, `/aside undo` restores a dismissal, and `/aside kept` opens ideas explicitly saved across chats; **Ask aside** and **New session** prepare drafts without sending them.
+
 `/long-running [topic or workspace]` uses [`long-running`](../skills/long-running/SKILL.md)
 for ongoing file-backed context and proactive local updates. A topic-local
 `.omp/RULES.md` restores the protocol on new/reset sessions; briefs remain

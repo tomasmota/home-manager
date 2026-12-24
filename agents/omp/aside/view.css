@@ -1,0 +1,154 @@
+.as-root {
+	container: aside / inline-size;
+	width: 100%;
+	min-width: 0;
+	margin: 4px 0;
+	color: var(--t1);
+	font: 450 13px/18px var(--sans);
+	font-variant-numeric: tabular-nums;
+}
+.as-head, .as-line, .as-tools, .as-notice {
+	display: flex;
+	align-items: center;
+	min-width: 0;
+}
+.as-root .as-btn {
+	display: flex;
+	align-items: center;
+	flex: 0 0 auto;
+	min-width: 0;
+	min-height: 0;
+	height: auto;
+	padding: 4px 7px;
+	background: transparent;
+	border: none;
+	border-radius: 6px;
+	box-shadow: none;
+	color: var(--accent-ink);
+	font: 520 13px/18px var(--sans);
+	text-align: left;
+	letter-spacing: -.08px;
+	white-space: nowrap;
+	transition: background-color 100ms, color 100ms;
+}
+.as-root .as-btn:hover { background: var(--fill-2); color: var(--t1); }
+.as-root .as-btn:focus-visible { box-shadow: inset 0 0 0 2px var(--accent-ring); }
+.as-heading, .as-name, .as-why, .as-title, .as-compact-title, .as-removed {
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+.as-compact {
+	background: var(--bg-4);
+	border: 1px solid var(--l2);
+	border-radius: 9px;
+	margin-bottom: 7px;
+}
+.as-compact .as-head { padding: 1px 3px; }
+.as-root .as-toggle { gap: 9px; padding: 6px 10px; }
+.as-compact .as-toggle:first-child {
+	flex: 1;
+	justify-content: flex-start;
+	color: var(--t2);
+	padding-left: 7px;
+}
+.as-compact .as-toggle:first-child:hover { background: transparent; color: var(--t1); }
+.as-compact-title { position: relative; padding-left: 20px; }
+.as-compact-title::before, .as-compact-title::after {
+	content: "";
+	position: absolute;
+	width: 10px;
+	height: 8px;
+	border: 1.3px solid var(--t3);
+	border-radius: 2px;
+	top: 3px;
+	left: 3px;
+}
+.as-compact-title::after { top: 6px; left: 0; border-top: none; border-right: none; }
+.as-chevron {
+	width: 7px;
+	height: 7px;
+	border-bottom: 1.5px solid currentColor;
+	border-right: 1.5px solid currentColor;
+	transform: translateY(-2px) rotate(45deg);
+}
+.as-open .as-chevron { transform: translateY(2px) rotate(225deg); }
+.as-open {
+	margin: 6px 0 8px;
+	border: 1px solid var(--l3);
+	border-radius: 13px;
+	background: var(--bg-4);
+	overflow: hidden;
+}
+.as-open .as-head { margin: 0 13px; padding: 10px 0 10px 4px; gap: 5px; border-bottom: 1px solid var(--l2); }
+.as-heading { flex: 1; }
+.as-caption { display: block; color: var(--t3); font: 600 10.5px/16px var(--sans); letter-spacing: 1.3px; margin-bottom: 2px; }
+.as-heading .as-read, .as-title {
+	display: block;
+	max-width: 100%;
+	padding: 0;
+	font: 600 16px/21px var(--sans);
+	letter-spacing: -.27px;
+	color: var(--t1);
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+.as-heading .as-read:hover { color: var(--accent-ink); background: transparent; }
+.as-root .as-library { color: var(--t3); font-size: 12px; }
+.as-list, .as-reader { padding: 8px 9px; }
+.as-item { border-radius: 8px; border: 1px solid transparent; }
+.as-item:not(.as-selected):hover { background: var(--fill-1); }
+.as-root .as-line .as-btn:first-child {
+	flex: 1;
+	justify-content: flex-start;
+	padding: 6px 0 6px 11px;
+	color: var(--t1);
+	background: transparent;
+	gap: 12px;
+}
+.as-number { flex: none; font: 480 12.5px/18px var(--mono); color: var(--t3); min-width: 21px; }
+.as-name { flex: 0 0 108px; font: 600 13.5px/19px var(--sans); letter-spacing: -.14px; }
+.as-why { flex: 1; color: var(--t2); font: 430 13.5px/19px var(--sans); }
+.as-root .as-dismiss { width: 30px; justify-content: center; margin: 0 4px; font: 400 17px/20px var(--sans); color: var(--t3); }
+.as-root .as-dismiss:hover { color: var(--bad-ink); }
+.as-selected { border-color: var(--accent); background: var(--bg-3); padding: 3px 0 5px; margin: 2px 0; }
+.as-selected .as-number { color: var(--accent-ink); }
+.as-selected .as-why { color: var(--t1); white-space: normal; overflow-wrap: anywhere; }
+.as-selected .as-name { white-space: normal; overflow-wrap: anywhere; }
+.as-tools { padding: 0 7px 0 37px; flex-wrap: wrap; gap: 1px 5px; }
+.as-tools .as-btn { font-size: 12.5px; }
+.as-tools .as-focus { margin-left: auto; color: var(--t2); }
+.as-tools .as-keep { color: var(--t2); }
+.as-body { padding: 6px 12px 8px; overflow-wrap: anywhere; }
+.as-empty { display: block; padding: 14px 17px; color: var(--t2); }
+.as-notice { padding: 3px 9px 3px 16px; gap: 8px; color: var(--t2); font-size: 12px; }
+.as-removed { flex: 1; }
+.as-notice .as-undo { font-size: 12px; }
+
+/* Only the combination emitted by the Aside composer decorator, never prose or code. */
+.sf-editor .sf-t-mono.sf-t-mark.sf-t-strong.sf-t-accent {
+	background: var(--accent-tint);
+	color: var(--accent-ink);
+	box-shadow: 0 0 0 1px var(--accent-border);
+	border-radius: 5px;
+	padding: 1px 3px;
+	font-weight: 560;
+}
+@container aside (width < 620px) {
+	.as-name { flex-basis: 102px; }
+	.as-tools { gap: 1px; padding-left: 8px; }
+	.as-tools .as-btn { font-size: 12px; padding: 5px 6px; }
+	.as-tools .as-focus { margin-left: 0; }
+}
+@container aside (width < 480px) {
+	.as-open .as-head { margin: 0 8px; gap: 1px; }
+	.as-caption { font-size: 9px; letter-spacing: .8px; }
+	.as-heading .as-read, .as-title { font-size: 14px; }
+	.as-list, .as-reader { padding: 6px; }
+	.as-root .as-line .as-btn:first-child { flex-wrap: wrap; gap: 2px 6px; padding-left: 8px; }
+	.as-name { flex: 1; }
+	.as-why { flex: 0 0 calc(100% - 27px); margin-left: 27px; font-size: 12.5px; line-height: 17px; }
+	.as-root .as-dismiss { margin: 0 2px; padding: 7px 4px; }
+	.as-tools .as-btn { padding: 7px 6px; }
+}

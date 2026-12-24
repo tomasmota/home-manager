@@ -10,6 +10,11 @@
     cp ${./guard}/*.ts "$out/guard/"
     ln -s ${pkgs.shfmt}/bin/shfmt "$out/shfmt"
   '';
+  asidePackage = pkgs.runCommand "omp-aside" {} ''
+    mkdir -p "$out/aside"
+    cp ${./aside.ts} "$out/aside.ts"
+    cp ${./aside}/*.{ts,css} "$out/aside/"
+  '';
   workReader = ../../darwin/tern/tern-ui/work_data.py;
   workPackage = pkgs.runCommand "omp-work-links" {} ''
     mkdir -p "$out/work-links"
@@ -35,6 +40,7 @@ in {
     (extension "agents/omp/guard.ts" ./guard.ts "${guardPackage}/guard.ts")
     (extension "agents/omp/status-line.ts" ./status-line.ts "${./status-line.ts}")
     (extension "agents/omp/work-links.ts" ./work-links.ts "${workPackage}/work-links.ts")
+    (extension "agents/omp/aside.ts" ./aside.ts "${asidePackage}/aside.ts")
     (extension "agents/omp/session-id.ts" ./session-id.ts "${./session-id.ts}")
     (extension "agents/omp/brief/brief.ts" ./brief/brief.ts "${./brief/brief.ts}")
   ];
@@ -46,6 +52,7 @@ in {
   inputs =
     moduleInputs "guard"
     // moduleInputs "work-links"
+    // moduleInputs "aside"
     // {
       "darwin/tern/tern-ui/work_data.py" = builtins.hashFile "sha256" workReader;
       "agents/omp/default.nix" = builtins.hashFile "sha256" ./default.nix;
