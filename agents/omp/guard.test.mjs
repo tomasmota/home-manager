@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import guard, { check, checkEval } from "./guard.ts";
+import { check, checkEval, installGuard } from "./guard.ts";
+import { review } from "./guard/review.ts";
 
 const cwd = "/work/infra/live/dev";
 
@@ -249,8 +250,9 @@ test("nested interpreter depth cannot silently bypass inspection", () => {
   assert.ok(checkEval(`subprocess.run(${JSON.stringify(argv)})`, cwd, false, devRuntime));
 });
 
-function host({ id = "review", entries = [], kind = "main", hasUI = true } = {}) {
+function host({ id = "review", entries = [], kind = "main", hasUI = true, reviewer = async () => undefined } = {}) {
   const handlers = {};
+  const reviews = [];
   let command;
   const statuses = [];
   const session = { file: `/sessions/${id}.jsonl`, entries };
@@ -270,23 +272,118 @@ function host({ id = "review", entries = [], kind = "main", hasUI = true } = {})
       confirm: async () => false,
     },
   };
-  guard(pi);
+  installGuard(pi, (ctx, input) => {
+    reviews.push({ ctx, input });
+    return reviewer(ctx, input);
+  });
   return {
-    handlers, context, session, statuses,
+    handlers, context, session, statuses, reviews,
     command: args => command(args, context),
     start: () => handlers.session_start({}, context),
     call: (input, toolName = "bash") => handlers.tool_call({ toolName, input }, context),
   };
 }
 
+const restart = { command: "kubectl --context control rollout restart deployment/web" };
 const restricted = { command: "kubectl --context control delete pod preview" };
 const destructive = { command: "kubectl --context prod delete namespace preview" };
 const devChange = { command: "tofu apply" };
 const approve = { data: { decision: "approve" } };
 
-test("approval shows the whole command as text, defaults to reject and grants only this call", async () => {
-  const { call, context } = host();
+const routine = { verdict: "routine", summary: "Restarts web.", impact: "Pods will be replaced in turn." };
+
+test("a routine review lets a named restart proceed in bash or literal eval without a prompt", async () => {
+  const h = host({ reviewer: async () => routine });
+  let prompts = 0;
+  h.context.ui.formDialog = async () => { prompts++; };
+  for (const input of [restart, { command: "kubectl --context prod rollout restart deployment/web", cwd: "../prod" }]) {
+    assert.equal(await h.call(input), undefined);
+    assert.equal(await h.call({ code: `await sh("${input.command}")`, language: "js" }, "eval"), undefined);
+  }
+  assert.equal(h.reviews.length, 4);
+  assert.equal(prompts, 0);
+});
+
+test("a previous routine review cannot stand in for missing, uncertain or mismatched advice", async () => {
+  let advice = routine;
+  const h = host({ reviewer: async () => advice });
+  let answer;
+  let prompts = 0;
+  h.context.ui.formDialog = async () => { prompts++; return answer; };
+  assert.equal(await h.call(restart), undefined);
+  for (advice of [undefined, { ...routine, verdict: "check" }, { ...routine, verdict: "mismatch" }]) {
+    answer = undefined;
+    assert.equal((await h.call(restart))?.block, true);
+    answer = approve;
+    assert.equal(await h.call(restart), undefined);
+  }
+  assert.equal(prompts, 6);
+  assert.equal(h.reviews.length, 7);
+});
+
+test("a late routine verdict cannot approve a restart after the review deadline", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const late = Promise.withResolvers();
+  let signal;
+  const h = host({
+    entries: [{ type: "message", message: { role: "user", content: "Restart web in control." } }],
+    reviewer: (ctx, input) => review(ctx, input, (_model, _request, options) => {
+      signal = options.signal;
+      return late.promise;
+    }),
+  });
+  h.context.modelRegistry = { find: () => ({}), resolver: () => async () => "synthetic" };
+  h.context.sessionManager.getSessionId = () => "example";
+  let html;
+  h.context.ui.formDialog = async form => { html = form; };
+  const pending = h.call(restart);
+  t.mock.timers.tick(8_000);
+  assert.equal(signal.aborted, true);
+  late.resolve({ stopReason: "stop", content: [{ type: "text", text: JSON.stringify(routine) }] });
+  assert.equal((await pending)?.block, true);
+  assert.match(html, /review unavailable/i);
+});
+
+test("routine advice still requires a decision for destructive, uncertain and mixed calls", async () => {
+  const h = host({ reviewer: async () => routine });
+  let prompts = 0;
+  h.context.ui.formDialog = async () => { prompts++; };
+  async function needsApproval(input, tool) {
+    const before = prompts;
+    const source = input.command ?? input.code;
+    assert.equal((await h.call(input, tool))?.block, true, source);
+    assert.equal(prompts, before + 1, source);
+  }
+  for (const command of [
+    "kubectl --context prod delete pod preview",
+    "kubectl --context control delete namespace preview",
+    "gcloud --project example-control compute instances delete preview",
+    "tofu apply",
+    "kubectl rollout restart deployment/web",
+    "kubectl --context staging rollout restart deployment/web",
+    "kubectl --context control --context staging rollout restart deployment/web",
+    'kubectl --context "prod-$region" rollout restart deployment/web',
+    'kubectl --context control -n "$namespace" rollout restart deployment/web',
+    "kubectl --context control unknown deployment/web",
+    "kubectl config use-context dev",
+  ]) await needsApproval({ command });
+  for (const other of [
+    "kubectl --context dev delete pod preview",
+    "kubectl --context control delete namespace preview",
+    "curl -X DELETE https://api.example.invalid/items/preview",
+  ]) {
+    for (const [first, second] of [[restart.command, other], [other, restart.command]]) {
+      await needsApproval({ command: `${first}; ${second}` });
+      await needsApproval({ code: `await sh("${first}"); await sh("${second}")`, language: "js" }, "eval");
+    }
+  }
+});
+
+test("a routine review of a deletion summarizes long source but never grants or carries over approval", async () => {
+  const routine = { verdict: "routine", summary: "Deletes the preview pod.", impact: "Its replacement may take a moment." };
+  const { call, context, reviews } = host({ reviewer: async () => routine });
   const command = `${restricted.command} # ${"x".repeat(2100)}\n# </pre><input> && tail`;
+  const input = { command, cwd: "../a&b", i: "Replacing preview pod" };
   let html;
   let answer;
   let prompts = 0;
@@ -296,22 +393,46 @@ test("approval shows the whole command as text, defaults to reject and grants on
     return answer;
   };
   for (answer of [undefined, {}, { data: {} }, { data: { decision: "reject" } }, { ...approve, timedOut: true }]) {
-    assert.equal((await call({ command }))?.block, true);
+    assert.equal((await call(input))?.block, true);
   }
-  assert.match(html, /<p>[^<]*control/i);
-  assert.match(html, /value="reject" checked>/);
-  assert.doesNotMatch(html, /value="approve" checked>/);
-  assert.ok(html.includes(`${"x".repeat(2100)}\n# &lt;/pre&gt;&lt;input&gt; &amp;&amp; tail</pre>`));
+  assert.equal(reviews[0].ctx, context);
+  assert.deepEqual(reviews[0].input, {
+    tool: "bash", language: "Bash", source: command, intent: input.i,
+    where: `/work/infra/live/a&b (session: ${cwd})`, reason: check(command, cwd, true).reason,
+  });
+  assert.ok(html.includes(routine.summary));
+  assert.ok(html.includes(routine.impact));
+  assert.match(html, /control/i);
+  assert.match(html, /a&amp;b/);
+  assert.doesNotMatch(html, /x{100}|<input> && tail/);
   answer = approve;
-  assert.equal(await call({ command }), undefined);
+  assert.equal(await call(input), undefined);
   answer = undefined;
-  assert.equal((await call({ command }))?.block, true);
+  assert.equal((await call(input))?.block, true);
   assert.equal(prompts, 7);
+  assert.equal(reviews.length, prompts);
+});
+
+test("eval reviews use the tool's language and title; missing advice still requires a decision", async () => {
+  const { call, context, reviews } = host();
+  let html;
+  let answer;
+  context.ui.formDialog = async form => { html = form; return answer; };
   const code = `await sh("kubectl --context prod delete pod stuck") // \x1b[2J<input>`;
+  const title = "Replacing stuck pod";
+  assert.equal((await call({ code, language: "js", title }, "eval"))?.block, true);
+  assert.match(html, /review unavailable/i);
+  assert.ok(html.includes("\\u001b[2J&lt;input&gt;"));
+  assert.deepEqual(reviews[0].input, {
+    tool: "eval", language: "JavaScript", source: code, intent: title, where: cwd, reason: checkEval(code, cwd, true).reason,
+  });
   answer = approve;
-  assert.equal(await call({ code }, "eval"), undefined);
-  assert.ok(html.includes("eval in " + cwd));
-  assert.ok(html.includes("\\u001b[2J&lt;input&gt;</pre>"));
+  for (const [language, expected] of [["py", "Python"], [undefined, "eval"], ["other", "eval"]]) {
+    const input = { code: `sh("${restricted.command}")`, language, title: 42, i: "Ignored" };
+    assert.equal(await call(input, "eval"), undefined);
+    assert.equal(reviews.at(-1).input.language, expected);
+    assert.equal(reviews.at(-1).input.intent, undefined);
+  }
 });
 
 test("confirmation fallback requires true and defaults to No", async () => {
@@ -324,7 +445,7 @@ test("confirmation fallback requires true and defaults to No", async () => {
     return true;
   };
   assert.equal(await call(restricted), undefined);
-  assert.ok(text.endsWith(restricted.command));
+  assert.ok(text.includes(restricted.command));
   assert.equal(options.initialIndex, 1);
   assert.ok(options.timeout > 0);
   context.ui.confirm = async () => "yes";
@@ -351,8 +472,8 @@ test("a failed, unsupported or timed-out form cannot fall through to a second pr
   assert.equal((await call(restricted))?.block, true);
 });
 
-test("dangerous calls never prompt or leak arguments to the agent when approval is impossible", async () => {
-  const { context, call } = host();
+test("only interactive requests for approval reach the reviewer or UI", async () => {
+  const { context, call, reviews } = host({ reviewer: async () => routine });
   let prompts = 0;
   context.ui.formDialog = async () => { prompts++; return approve; };
   for (const [command, kind, hasUI, mode] of [
@@ -369,14 +490,17 @@ test("dangerous calls never prompt or leak arguments to the agent when approval 
     const result = await call({ command: `${command} --token=private-marker` });
     assert.equal(result?.block, true);
     assert.doesNotMatch(result.reason, /private-marker|--token|preview/);
+    if (command !== destructive.command) assert.equal((await call(restart))?.block, true);
   }
-  assert.equal(prompts, 0);
+  context.agent.kind = "main";
   assert.equal(await call({ command: "kubectl --context prod get pods" }), undefined);
   assert.equal(await call({ command: "git push --force origin main" }), undefined);
+  assert.equal(prompts, 0);
+  assert.equal(reviews.length, 0);
 });
 
 test("malformed shell and eval calls fail closed without intercepting unrelated tools", async () => {
-  const { call, context } = host();
+  const { call, context, reviews } = host();
   context.ui.confirm = async () => true;
   for (const input of [undefined, null, {}, { command: [] }, { command: "pwd", cwd: {} }, { command: "pwd\0" }]) {
     assert.equal((await call(input))?.block, true);
@@ -388,6 +512,7 @@ test("malformed shell and eval calls fail closed without intercepting unrelated 
   assert.equal((await call({ ...devChange, cwd: "../prod" }))?.block, true);
   context.cwd = "/work/infra/live/prod";
   assert.equal((await call({ ...devChange, cwd: "../dev" }))?.block, true);
+  assert.equal(reviews.length, 0);
 });
 
 test("session choice persists on resume and follows the active branch, not abandoned entries", async () => {
@@ -453,12 +578,32 @@ test("parallel session trees share only their own switch, with no child or stale
   assert.equal((await child.call(devChange))?.block, true);
 });
 
+test("navigation or UI loss invalidates a pending routine review before it can allow or prompt", async () => {
+  for (const change of ["branch", "session", "file", "ui"]) {
+    const advice = Promise.withResolvers();
+    const h = host({ reviewer: () => advice.promise });
+    let prompts = 0;
+    h.context.ui.formDialog = async () => { prompts++; return approve; };
+    const pending = h.call(restart);
+    assert.equal(h.reviews.length, 1);
+    if (change === "branch") await h.handlers.session_tree({}, h.context);
+    if (change === "session") await h.handlers.session_switch({ reason: "new" }, h.context);
+    if (change === "file") h.session.file = "/sessions/other.jsonl";
+    if (change === "ui") h.context.hasUI = false;
+    advice.resolve(routine);
+    assert.equal((await pending)?.block, true);
+    assert.equal(prompts, 0);
+  }
+});
+
 test("a stale dialog cannot approve a pending call after navigation or UI loss", async () => {
   for (const navigate of [true, false]) {
     const h = host({ id: "pending" });
     const dialog = Promise.withResolvers();
-    h.context.ui.formDialog = () => dialog.promise;
+    const opened = Promise.withResolvers();
+    h.context.ui.formDialog = () => { opened.resolve(); return dialog.promise; };
     const pending = h.call(restricted);
+    await opened.promise;
     if (navigate) await h.handlers.session_tree({}, h.context);
     else h.context.hasUI = false;
     dialog.resolve(approve);

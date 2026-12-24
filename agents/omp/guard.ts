@@ -2,13 +2,17 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
+import { approveOnce } from "./guard/approval.ts";
 import { cloud } from "./guard/cloud.ts";
 import { cluster } from "./guard/cluster.ts";
 import { bq } from "./guard/data.ts";
 import { inspectEval } from "./guard/eval.ts";
 import { cloudHttp } from "./guard/http.ts";
 import { iac } from "./guard/iac.ts";
-import { decide, strongest, type Command, type Env, type Finding, type Runtime, type RuntimeContext } from "./guard/policy.ts";
+import {
+  decide, environment, strongest, type Command, type Env, type Finding, type ReviewScope, type Runtime, type RuntimeContext,
+} from "./guard/policy.ts";
+import { review, type ReviewInput } from "./guard/review.ts";
 import { runtimeFor } from "./guard/runtime.ts";
 import { walkShell } from "./guard/shell.ts";
 import { interpreter } from "./guard/wrappers.ts";
@@ -22,12 +26,28 @@ function scriptRuntime(cmd: Command): Runtime {
   return { ...cmd.runtime, env: Object.assign(env, cmd.env) };
 }
 
-function inspect(source: string, cwd: string, on: boolean, runtime: Runtime, cell: boolean): Finding | undefined {
+// Only the inline patch value vetted by the cluster classifier may contain
+// JSON braces or brackets. Substitutions and wildcards still veto the call.
+function concreteArgs({ tool, args }: Command): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!/[$*?{}\[\]]/.test(arg)) continue;
+    if (/[$*?]/.test(arg) || (tool !== "kubectl" && tool !== "k") || !args.includes("patch")) return false;
+    if (/^(?:--patch=|-p=?)\s*[\[{]/.test(arg)) continue;
+    if ((args[i - 1] !== "--patch" && args[i - 1] !== "-p") || !/^\s*[\[{]/.test(arg)) return false;
+  }
+  return true;
+}
+
+function inspect(source: string, cwd: string, on: boolean, runtime: Runtime, cell: boolean, scope?: ReviewScope): Finding | undefined {
   // An eval cell may launch a shell which launches another interpreter. Bound
   // that crossing independently of nesting within either language's parser.
   function script(code: string, dir: string, rt: Runtime, depth: number): Finding | undefined {
-    if (depth > 8) return { level: "ask", reason: "Nested scripts are too deep to inspect for infrastructure changes" };
-    return inspectEval(code, dir, (command, at = dir) => shell(command, at, rt, depth));
+    if (depth > 8) {
+      if (scope) scope.eligible = false;
+      return { level: "ask", reason: "Nested scripts are too deep to inspect for infrastructure changes" };
+    }
+    return inspectEval(code, dir, (command, at = dir) => shell(command, at, rt, depth), scope);
   }
 
   function shell(command: string | string[], dir: string, rt: Runtime, depth: number): Finding | undefined {
@@ -35,8 +55,16 @@ function inspect(source: string, cwd: string, on: boolean, runtime: Runtime, cel
       const code = interpreter(cmd.tool, cmd.args, cmd.stdin)?.code;
       if (code !== undefined) return script(code, cmd.cwd, scriptRuntime(cmd), depth + 1);
       const intent = cluster(cmd) ?? cloud(cmd) ?? cloudHttp(cmd) ?? bq(cmd) ?? iac(cmd);
+      // Even a dev deletion that needs no prompt alone vetoes a mixed call.
+      // An unclassified curl can write outside the cloud API rules.
+      if (scope && scope.eligible !== false && (intent || cmd.tool === "curl")) {
+        scope.eligible = intent?.autoEligible === true &&
+          (intent.risk === "change" || (cmd.tool === "gcloud" && intent.risk === "ask")) &&
+          intent.implicit === undefined && !!intent.targets?.length &&
+          intent.targets.every(target => /^[\w.-]+$/.test(target) && environment(target) !== "other") && concreteArgs(cmd);
+      }
       return decide(cmd.tool, intent, on);
-    });
+    }, scope);
   }
 
   return cell ? script(source, cwd, runtime, 0) : shell(source, cwd, runtime, 0);
@@ -51,7 +79,6 @@ export function checkEval(code: string, cwd: string, on: boolean, runtimeInput?:
 }
 
 const ENTRY_TYPE = "dev.tomasmota.guard";
-const APPROVAL_TIMEOUT = 120_000;
 type Branch = { on: boolean; file?: string };
 
 // Omp rebinds this factory for each child. A child transcript lives below
@@ -75,50 +102,15 @@ function guarded(ctx: ExtensionContext, branch: Branch): boolean {
   return true;
 }
 
-function escapeHtml(text: string): string {
-  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
-
-function visible(text: string): string {
-  return text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g,
-    ch => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
-}
-
-async function approveOnce(ui: ExtensionContext["ui"], reason: string, preview: string): Promise<boolean> {
-  const title = "Guard: allow this infrastructure change once?";
-  // The host may submit the current form values on timeout. Also bound hosts
-  // that never answer a dialog or ignore its configured countdown.
-  const controller = new AbortController();
-  const expired = Promise.withResolvers<boolean>();
-  const cancel = () => {
-    expired.resolve(false);
-    controller.abort();
-  };
-  const timer = setTimeout(cancel, APPROVAL_TIMEOUT);
-  const options = { signal: controller.signal, timeout: APPROVAL_TIMEOUT, onTimeout: cancel };
-  try {
-    const answer = ui.formDialog
-      ? ui.formDialog(`<form>
-    <h2>${title}</h2>
-    <p>${escapeHtml(reason)}</p>
-    <pre>${escapeHtml(preview)}</pre>
-    <label><input type="radio" name="decision" value="reject" checked> Reject</label>
-    <label><input type="radio" name="decision" value="approve"> Approve once</label>
-  </form>`, options).then(result => result?.data?.decision === "approve" && (result.timedOut === undefined || result.timedOut === false))
-      : ui.confirm(title, `${reason}\n\n${preview}`, { ...options, initialIndex: 1 }).then(yes => yes === true);
-    return await Promise.race([expired.promise, answer]) && !controller.signal.aborted;
-  } catch {
-    return false;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 function block(reason: string) {
   return { block: true, reason: `Guard: ${reason}` };
 }
 
 export default function guard(pi: ExtensionAPI): void {
+  installGuard(pi, review);
+}
+
+export function installGuard(pi: ExtensionAPI, reviewer: typeof review): void {
   let branch: Branch = { on: true };
 
   const detach = () => {
@@ -180,7 +172,7 @@ export default function guard(pi: ExtensionAPI): void {
     const tool = event.toolName;
     if (tool !== "bash" && tool !== "eval") return;
     try {
-      const input = event.input as { command?: unknown; code?: unknown; cwd?: unknown } | null;
+      const input = event.input as Record<string, unknown> | null;
       const source = tool === "bash" ? input?.command : input?.code;
       const dir = input?.cwd;
       if (typeof source !== "string" || !source.trim() || source.includes("\0") ||
@@ -190,18 +182,34 @@ export default function guard(pi: ExtensionAPI): void {
       }
       const current = branch;
       const on = guarded(ctx, current);
-      const run = tool === "bash" ? check : checkEval;
-      let finding = run(source, ctx.cwd, on);
+      const scope: ReviewScope | undefined = interactive(ctx) ? {} : undefined;
+      const runtime = runtimeFor();
+      const cell = tool === "eval";
+      let finding = inspect(source, ctx.cwd, on, runtime, cell, scope);
       // Omp normally runs in the session directory. A supplied cwd must not
       // conceal a production operation on a host that ignores that field.
       const cwd = dir ? resolve(ctx.cwd, dir.replace(/^~(?=\/|$)/, () => homedir())) : ctx.cwd;
-      if (cwd !== ctx.cwd && finding?.level !== "deny") finding = strongest(finding, run(source, cwd, on));
+      if (cwd !== ctx.cwd && finding?.level !== "deny") {
+        finding = strongest(finding, inspect(source, cwd, on, runtime, cell, scope));
+      }
       if (!finding) return;
       if (finding.level === "deny") return block(`denied: ${finding.reason}. Do not retry or work around this.`);
-      if (!interactive(ctx)) return block(`approval required: ${finding.reason}`);
-      const where = cwd === ctx.cwd ? cwd : `${cwd} (session: ${ctx.cwd})`;
-      const approved = await approveOnce(ctx.ui, finding.reason, visible(`${tool} in ${where}\n${source}`));
-      if (!approved || current !== branch || !interactive(ctx)) {
+      if (!scope) return block(`approval required: ${finding.reason}`);
+      const file = ctx.sessionManager.getSessionFile();
+      const active = () => current === branch && interactive(ctx) && file === ctx.sessionManager.getSessionFile();
+      const intent = tool === "bash" ? input?.i : input?.title;
+      const request: ReviewInput = {
+        tool,
+        language: tool === "bash" ? "Bash" : input?.language === "py" ? "Python" : input?.language === "js" ? "JavaScript" : "eval",
+        source,
+        where: cwd === ctx.cwd ? cwd : `${cwd} (session: ${ctx.cwd})`,
+        reason: finding.reason,
+      };
+      if (typeof intent === "string") request.intent = intent;
+      const advice = await reviewer(ctx, request);
+      if (!active()) return block("not approved: the session or UI changed during review.");
+      if (scope.eligible === true && advice?.verdict === "routine") return;
+      if (!await approveOnce(ctx.ui, request, advice) || !active()) {
         return block("not approved: this call needs an explicit one-time decision.");
       }
     } catch {

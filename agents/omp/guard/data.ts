@@ -10,6 +10,7 @@ const flags = "--project_id --project-id --configuration --location --format --d
   " --time_partitioning_type --time_partitioning_field --time_partitioning_expiration --range_partitioning --clustering_fields" +
   " --description --expiration --view --view_udf_resource --materialized_view --set_label --clear_label --template_suffix -x --source" +
   " --default_kms_key --default_partition_expiration --default_table_expiration --params --member --role --etag --add_tags --remove_tags";
+const basic = ["--project_id", "--project-id", "--location", "-q", "--quiet"];
 const uncertain: Intent = { risk: "ask", reason: "BigQuery job or write destination cannot be determined" };
 
 // Keep quoted identifiers distinct from keywords and never split a script at
@@ -53,7 +54,15 @@ function projectOf(name: string, parts: number): string | undefined {
   if (/[$\\*?{}]/.test(name.replace(/\$\d+$/, ""))) return "$";
 }
 
-type Write = (name: string | undefined, destructive?: boolean, parts?: number) => Intent;
+type Write = (name: string | undefined, destructive?: boolean, parts?: number, appendOrCreate?: boolean) => Intent;
+
+// A function can be a remote routine. Do not infer its effects from its name.
+function hasCall(words: string[], start: number): boolean {
+  for (let i = start; i + 1 < words.length; i++) {
+    if (words[i + 1] === "(" && /^[\w`]/.test(words[i])) return true;
+  }
+  return false;
+}
 
 function statement(words: string[], write: Write): Intent | undefined {
   let i = 0;
@@ -125,7 +134,10 @@ function statement(words: string[], write: Write): Intent | undefined {
   let name = words[i++];
   if (!name || !/^[\w`$]/.test(name)) return uncertain;
   while (words[i] === "." || words[i] === ":") name += words[i++] + words[i++];
-  return write(name.replaceAll("`", ""), destructive, parts);
+  // Skip the optional list of destination columns, not function calls in the source.
+  const source = words[i] === "(" ? words.indexOf(")", i) + 1 : i;
+  const append = words[0] === "insert" && /^(values|select)$/.test(words[source]) && !hasCall(words, source + 1);
+  return write(name.replaceAll("`", ""), destructive, parts, append);
 }
 
 // Rank complete operations, not a union of their targets: deleting a dev
@@ -148,11 +160,17 @@ export function bq(cmd: Command): Intent | undefined {
 
   let project = cli.last("--project_id", "--project-id");
   const dataset = cli.last("--dataset_id");
-  const write: Write = (name, destructive = false, parts = 3) => {
+  const write: Write = (name, destructive = false, parts = 3, appendOrCreate = false) => {
     if (!name) return uncertain;
     const target = projectOf(name, parts) ?? (dataset && parts === 3 && !name.includes(".") ? projectOf(dataset, 2) : undefined);
     const scope = target ? { targets: [target] } : cloudProject(cmd, project, cli.last("--configuration"));
-    return destructive ? { risk: "destructive", reason: "deletes or replaces BigQuery resources", ...scope } : { risk: "change", ...scope };
+    if (destructive) return { risk: "destructive", reason: "deletes or replaces BigQuery resources", ...scope };
+    const intent: Intent = { risk: "change", ...scope };
+    if (appendOrCreate && scope.targets?.length && /^[\w-]+$/.test(scope.targets[0]) &&
+        (parts === 2 ? /^(?:[\w-]+:)?\w+$/ : /^(?:[\w-]+[:.])?\w+\.\w+$/).test(name)) {
+      intent.autoEligible = true;
+    }
+    return intent;
   };
   const replace = /^(?:true|1)$/i.test(cli.last("--replace") ?? "");
   if (verb === "rm") return write(pos[0], true, cli.has("--dataset", "-d") ? 2 : 3);
@@ -161,17 +179,24 @@ export function bq(cmd: Command): Intent | undefined {
     return write(pos.at(-1), overwrite);
   }
   if (verb === "extract") return pos[1]?.startsWith("gs://") ? write(pos[1]) : uncertain;
-  if (verb === "load" || verb === "insert") return write(pos[0], replace);
+  if (verb === "load" || verb === "insert") {
+    const append = verb === "insert" && pos.length === 1 && !!cmd.stdin && cli.only(...basic);
+    return write(pos[0], replace, 3, append);
+  }
   if (/^(?:mk|update|cancel|set-iam-policy|add-iam-policy-binding|remove-iam-policy-binding)$/.test(verb)) {
     if (cli.has("--transfer_config", "--transfer_run")) return uncertain;
-    return write(pos[0], false, cli.has("--dataset", "-d") ? 2 : 3);
+    const create = verb === "mk" && pos.length === 1 && cli.only(...basic, "--dataset", "-d", "--table", "-t");
+    return write(pos[0], false, cli.has("--dataset", "-d") ? 2 : 3, create);
   }
   if (verb !== "query") return uncertain;
 
   const scheduled = cli.has("--schedule", "--target_dataset", "--flagfile", "--bigqueryrc");
   if (!scheduled && !cli.has("--nodry_run") && /^(?:true|1)$/i.test(cli.last("--dry_run", "--dry-run") ?? "")) return;
   let best: Intent | undefined = scheduled ? uncertain : undefined;
+  // Ranking selects the static finding; automatic approval requires every write to qualify.
+  let eligible = cli.only(...basic, "--use_legacy_sql", "--nouse_legacy_sql", "--use-legacy-sql") && pos.length <= 1;
   function record(intent: Intent | undefined) {
+    if (intent && !intent.autoEligible) eligible = false;
     if (intent && (!best || priority(intent) > priority(best))) best = intent;
   }
   const destination = cli.last("--destination_table", "--destination-table");
@@ -182,6 +207,8 @@ export function bq(cmd: Command): Intent | undefined {
   let parsed = false;
   for (const words of statements(sql ?? "")) {
     parsed = true;
+    if (words.some(word => !/^['"]/.test(word) && /[$@?]/.test(word)) ||
+        (words[0] !== "insert" && hasCall(words, 0))) eligible = false;
     if (words[0] === "set" && words[1] === "@" && words[2] === "@" && words[3] === "dataset_project_id") {
       project = /^['"]([\w.-]+)['"]$/.exec(words[5])?.[1] ?? "$";
     } else {
@@ -189,5 +216,5 @@ export function bq(cmd: Command): Intent | undefined {
     }
   }
   if (!parsed) record(uncertain);
-  return best;
+  return best?.autoEligible && !eligible ? { ...best, autoEligible: false } : best;
 }

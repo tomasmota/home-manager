@@ -18,10 +18,14 @@ export type Command = {
 };
 export type Intent = {
   risk: "change" | "destructive" | "switch" | "ask" | "deny";
+  autoEligible?: boolean;
   targets?: string[];
   implicit?: string;
   reason?: string;
 };
+
+// Per tool call: no evidence yet, eligible change seen, or permanently vetoed.
+export type ReviewScope = { eligible?: boolean };
 
 const PROD = /(?:^|[^a-z0-9])(?:prod(?:uction)?|prd)\d*(?![a-z0-9])/i;
 const CONTROL = /(?:^|[^a-z0-9])control\d*(?![a-z0-9])/i;
@@ -90,6 +94,7 @@ export type ParsedArgs = {
   values: (...names: string[]) => string[];
   last: (...names: string[]) => string | undefined;
   has: (...names: string[]) => boolean;
+  only: (...names: string[]) => boolean;
 };
 
 // Keep occurrences in command-line order, including across alternative spellings.
@@ -130,5 +135,6 @@ export function parseArgs(args: string[], valueFlags: string): ParsedArgs {
     },
     last: (...names: string[]) => flags.findLast(([name]) => names.includes(name))?.[1],
     has: (...names: string[]) => flags.some(([name]) => names.includes(name)),
+    only: (...names: string[]) => flags.every(([name]) => names.includes(name)),
   };
 }

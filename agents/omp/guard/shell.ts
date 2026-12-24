@@ -2,8 +2,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { strongest, type Command, type Finding, type Runtime } from "./policy.ts";
-import { shellScript, unwrap } from "./wrappers.ts";
+import { strongest, type Command, type Finding, type ReviewScope, type Runtime } from "./policy.ts";
+import { interpreter, shellScript, unwrap } from "./wrappers.ts";
 
 // mvdan/sh typed JSON tags only interface fields. Empty fields are omitted.
 type Lit = { Value: string };
@@ -53,6 +53,21 @@ function parse(input: string): Stmt[] | undefined {
 const hint = /\b(?:kubectl|k|ks|kn|knettool|helm(?:file)?|flux|argocd|gcloud|gsutil|bq|googleapis\.com|tofu|terraform|terragrunt|tf\w*|KUBECONFIG|CLOUDSDK_\w+)\b|--(?:kube-)?(?:context|project|configuration)\b/;
 function possibleInfra(text: string) {
   return hint.test(text) || (/[\\'"`]/.test(text) && hint.test(text.replace(/\\\r?\n|[\\'"`]/g, "")));
+}
+
+// No finding can mean either a classified read or a command outside the
+// guard's remit. Only the former and known inert helpers can share a review.
+const classified = /^(?:kubectl|k|ks|kn|knettool|helmfile|helm|flux|argocd|gcloud|gsutil|curl|bq|terraform|tofu|terragrunt|tfi|tfp|tfpt|tfs|tfv|tfa|tfat|tfd|tfu)$/;
+const helpers = /^(?::|true|false|echo|pwd|test|\[|set|shift|wait|break|continue|return|exit|cd|pushd|popd|sleep|cat|wc|head|tail|grep|egrep|fgrep|cut|tr)$/;
+
+function understood({ tool, args, stdin }: Command): boolean {
+  if (classified.test(tool) || helpers.test(tool)) return true;
+  if (tool === "printf") return !args[0]?.startsWith("-v") && !args[0]?.includes("%n");
+  if (tool === "jq") return !args.some(arg => /\bsystem\s*\(|^(?:-\w*f|--from-file)/.test(arg));
+  if (tool === "sort" || tool === "uniq") return args.every(arg => /^-[bcdfginru]+$/.test(arg));
+  // Inline code is visited by guard.ts; a filename or preload is not.
+  return interpreter(tool, args, stdin)?.code !== undefined &&
+    (!args.length || /^(?:-|-[cep]|-pe|--(?:eval|print)(?:=.*)?)$/.test(args[0]));
 }
 
 type Scope = Pick<Command, "cwd" | "env" | "runtime" | "unsetVars" | "clearEnv"> & {
@@ -132,7 +147,13 @@ function ansi(text: string): string {
   });
 }
 
-export function walkShell(source: string | string[], cwd: string, runtime: Runtime, visit: (cmd: Command) => Finding | undefined): Finding | undefined {
+export function walkShell(
+  source: string | string[],
+  cwd: string,
+  runtime: Runtime,
+  visit: (cmd: Command) => Finding | undefined,
+  scope?: ReviewScope,
+): Finding | undefined {
   if (!source.length || (typeof source === "string" && !source.trim())) return;
   let finding: Finding | undefined;
   let steps = 4096, depth = 0, remaining = 4 * maxLength;
@@ -145,6 +166,7 @@ export function walkShell(source: string | string[], cwd: string, runtime: Runti
   }
 
   function uncertain(reason: string, text?: string) {
+    if (scope) scope.eligible = false;
     if (possibleInfra(text ?? "") || (typeof source === "string" ? possibleInfra(source) : source.some(possibleInfra))) {
       finding = strongest(finding, { level: "ask", reason });
     }
@@ -179,6 +201,8 @@ export function walkShell(source: string | string[], cwd: string, runtime: Runti
     for (const part of w?.Parts ?? []) {
       const value = part.Value ?? "";
       if (part.Type === "Lit") {
+        // Globs and brace expansions can turn one operand into many.
+        if (scope && quote === "plain" && value !== "[" && /[\[*?{]/.test(value)) scope.eligible = false;
         if (quote === "raw") out += value;
         else if (quote === "plain") out += value.replace(/\\(.)/gs, "$1");
         else out += value.replace(quote === "double" ? /\\([\\$`"])/g : /\\([\\$`])/g, "$1");
@@ -202,6 +226,7 @@ export function walkShell(source: string | string[], cwd: string, runtime: Runti
       }
       if (out.length > maxLength) throw limit;
     }
+    if (scope && out.includes(dynamic)) scope.eligible = false;
     charge(out);
     return out;
   }
@@ -234,6 +259,7 @@ export function walkShell(source: string | string[], cwd: string, runtime: Runti
       let name = item.Name?.Value;
       let value = word(item.Value, s);
       if (item.Array || item.Index) {
+        if (scope) scope.eligible = false;
         substitutions(item.Array ?? item.Index, s);
         value = dynamic;
       }
@@ -298,11 +324,22 @@ export function walkShell(source: string | string[], cwd: string, runtime: Runti
     // Model repeated deletes as TYPE NAME NAME, even if xargs supplies all
     // operands. The cluster classifier still decides verb, dry-run and target.
     const repeated = s.batch || batch;
+    if (scope) {
+      const at = argv.length - args.length - 1;
+      if (repeated || /^\.\.?\//.test(argv[at])) scope.eligible = false;
+      // Wrapper side effects are outside the wrapped command's classification.
+      for (let i = 0; i < at; i++) {
+        if (/^(?:direnv$|-o|--(?:output|edit|chroot)(?:=|$))/.test(argv[i])) scope.eligible = false;
+      }
+    }
     if (repeated && (tool === "kubectl" || tool === "k") && args.includes("delete")) args.push(dynamic, dynamic, dynamic);
     finding = strongest(finding, visit(cmd));
     if (finding?.level === "deny") return;
     if (tool.includes("$")) uncertain("Cannot resolve a possible infrastructure executable", argv.join(" "));
     const nested = split === undefined ? shellScript(cmd) : { mode: "shell", source: split, stdin: cmd.stdin, params: undefined };
+    if (scope && scope.eligible !== false && (nested
+      ? args.some(arg => /^(?:--(?:rcfile|init-file)(?:=|$)|(?:-o)?(?:Proxy|Local)Command[ =])/.test(arg))
+      : !understood(cmd))) scope.eligible = false;
     if (nested) {
       let child = s;
       if (nested.mode === "remote") {
@@ -413,6 +450,9 @@ export function walkShell(source: string | string[], cwd: string, runtime: Runti
     if (stmt.Background) s = fork(s);
     for (const redir of stmt.Redirs ?? []) {
       const value = word(redir.Word, s);
+      // A redirection can truncate a file even on a read or a bare statement.
+      if (scope && !/^(?:<|<<|<<-|<<<|<&)$/.test(redir.Op) && value !== "/dev/null" &&
+          !(redir.Op === ">&" && /^(?:\d+|-)$/.test(value))) scope.eligible = false;
       let input: string | undefined;
       if (redir.Op === "<<" || redir.Op === "<<-") {
         const quoted = redir.Word.Parts?.some(part => part.Type !== "Lit" || part.Value?.includes("\\"));
@@ -449,6 +489,7 @@ export function walkShell(source: string | string[], cwd: string, runtime: Runti
     }
   } catch (error) {
     if (error === unavailable) {
+      if (scope) scope.eligible = false;
       finding = strongest(finding, { level: "ask", reason: "Shell parser unavailable; cannot rule out infrastructure changes" });
     } else {
       if (error !== limit && !(error instanceof RangeError)) throw error;

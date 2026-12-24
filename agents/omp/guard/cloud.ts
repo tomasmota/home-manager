@@ -70,6 +70,44 @@ const CHANGES = new Set(`create delete update set unset patch deploy resize enab
   get-credentials destroy purge flush truncate bulk-delete delete-instances set-custom-constraint delete-custom-constraint
   rm rb mb cp mv rsync ch rewrite compose setmeta lock release`.split(/\s+/));
 
+const routineFlags = ["--project", "--configuration", "--format", "--verbosity", "--quiet", "-q", "--async"];
+
+// Require an exact service/resource/action and constrain options as well as the
+// verb: even an instance create can run scripts or attach an existing disk.
+function routineCloud(opts: ParsedArgs): boolean {
+  const [service, resource, verb, name] = opts.pos;
+  if (opts.pos.length !== 4 || opts.tail.length || !/^[a-z0-9][a-z0-9._-]*$/i.test(name)) return false;
+  if (service === "compute" && resource === "instances") {
+    if (verb === "create") return opts.only(...routineFlags, "--zone", "--machine-type", "--labels");
+    if (verb === "add-labels") return opts.has("--labels") && opts.only(...routineFlags, "--zone", "--labels");
+    return /^(?:start|restart|resume)$/.test(verb) && opts.only(...routineFlags, "--zone");
+  }
+  if (service === "sql" && resource === "instances" && verb === "restart") return opts.only(...routineFlags);
+  if (service === "pubsub" && resource === "topics" && verb === "create") return opts.only(...routineFlags, "--labels");
+  if (service === "run" && resource === "services" && verb === "update") {
+    return /^[1-9]\d*$/.test(opts.last("--min-instances") ?? "") && opts.only(...routineFlags, "--region", "--min-instances");
+  }
+  return false;
+}
+
+// These groups aren't in GROUPS: keep their static ask, even for an exact read.
+function computeLookup(opts: ParsedArgs): Intent | undefined {
+  const [, resource, verb, name] = opts.pos;
+  const zonal = resource === "reservations" || resource === "accelerator-types";
+  if (!zonal && resource !== "ssl-policies" && resource !== "forwarding-rules") return;
+  if (opts.tail.length || (zonal ? opts.has("--region", "--global") : opts.has("--zone"))) return;
+  if (opts.values("--zone", "--region", "--global").length > 1) return;
+  if (verb === "list" && opts.pos.length === 3) {
+    if (!opts.only("--project", "--format", "--zone", "--region", "--global", "--filter", "--sort-by", "--limit", "--page-size")) return;
+  } else if (verb !== "describe" || opts.pos.length !== 4 || !/^[a-z0-9][a-z0-9-]*$/.test(name) ||
+      !opts.only("--project", "--format", "--zone", "--region", "--global")) return;
+  const targets = opts.values("--project");
+  if (targets.length !== 1 || !/^[a-z][a-z0-9-]*$/.test(targets[0])) return;
+  if (opts.values("--filter", "--format", "--zone", "--region", "--sort-by", "--limit", "--page-size")
+      .some(value => !value || /^[-@]/.test(value))) return;
+  return { risk: "ask", targets, reason: `inspects Compute ${resource}`, autoEligible: true };
+}
+
 function configuredProject(cmd: Command, name?: string): string | undefined {
   const dir = cmd.env.CLOUDSDK_CONFIG;
   if (name === "" || name?.includes("$") || dir?.includes("$") || dir?.split("/").includes("..")) return;
@@ -174,7 +212,11 @@ function storage(cmd: Command, opts: ParsedArgs, verb: string, operands: string[
   if (verb === "mb" || (verb === "create" && opts.pos[1] === "buckets" && opts.pos[2] === verb)) {
     const owner = cloudProject(cmd, opts.last("--project", "-p"), opts.last("--configuration"));
     targets.push(...(owner.targets ?? [""]));
-    return { risk: "change", targets, implicit: owner.implicit };
+    const intent: Intent = { risk: "change", targets, implicit: owner.implicit };
+    if (operands.length === 1 && /^gs:\/\/[a-z0-9][a-z0-9._-]*\/?$/.test(operands[0]) &&
+        (gsutil ? cmd.args[0] === "mb" && opts.only("-p", "-l", "-c") :
+          verb === "create" && opts.only(...routineFlags, "--location", "--storage-class"))) intent.autoEligible = true;
+    return intent;
   }
   return { risk: /^(rm|rb|delete|purge|destroy)$/.test(verb) ? "destructive" : "change", targets };
 }
@@ -184,6 +226,10 @@ export function cloud(cmd: Command): Intent | undefined {
   if (!gsutil && cmd.tool !== "gcloud") return;
   const opts = gsutil ? gsutilOptions(cmd.args) : parseArgs(cmd.args, GCLOUD_VALUES);
   const words = opts.pos;
+  if (!gsutil && words[0] === "compute") {
+    const lookup = computeLookup(opts);
+    if (lookup) return lookup;
+  }
   if (!gsutil && /^(alpha|beta|preview)$/.test(words[0])) words.shift();
   const [service, sub] = words;
   if (opts.has("--help") || (!gsutil && opts.has("-h")) || /^(help|version|info|topic)$/.test(service)) return;
@@ -230,6 +276,7 @@ export function cloud(cmd: Command): Intent | undefined {
       intent = { risk: "switch", ...target, reason: "updates the active Kubernetes context" };
     } else {
       intent = { risk: destructive ? "destructive" : "change", ...target };
+      if (!destructive && routineCloud(opts)) intent.autoEligible = true;
       if (verb.includes("iam-policy")) intent.reason = "changes an IAM policy";
     }
   }

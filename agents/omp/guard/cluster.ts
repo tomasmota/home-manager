@@ -2,6 +2,10 @@ import { delimiter, resolve } from "node:path";
 import { environment, parseArgs, type Command, type Intent, type ParsedArgs } from "./policy.ts";
 const unknown: Intent = { risk: "ask", reason: "unrecognized cluster operation" };
 const change: Intent = { risk: "change" };
+const routine: Intent = { risk: "change", autoEligible: true };
+const routineFlags = ["-n", "--namespace", "--context", "--cluster", "--request-timeout", "--timeout"];
+const resourceName = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
+const literalImage = /^(?:[a-z0-9.-]+(?::\d+)?\/)?[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*(?::[\w][\w.-]{0,127}|@sha256:[a-f0-9]{64})$/;
 const kubeFlags = "-n --namespace --context --cluster --kubeconfig --server --user --token --as --as-group --as-uid --certificate-authority --client-certificate --client-key --cache-dir --tls-server-name --request-timeout -l --selector --field-selector --timeout -v --v";
 const kubectlFlags = `${kubeFlags} -s --as-user-extra --username --password --proxy-url -f --filename -k --kustomize -o --output --raw --grace-period --cascade --chunk-size --log-dir --log-file --profile --profile-output --kuberc --replicas --current-replicas --resource-version --subresource --type -p --patch --patch-file --prune-allowlist --field-manager --to-revision --revision`;
 const helmFlags = "-n --namespace --kube-context --kubeconfig --kube-apiserver --server --kube-token --kube-as-user --kube-as-group --kube-ca-file --kube-tls-server-name --registry-config --repository-config --repository-cache --qps --burst-limit -f --values --set --set-string --set-file --set-json --timeout --history-max --output -o --version";
@@ -70,6 +74,95 @@ function dryRun(args: ParsedArgs): boolean {
 
 const sensitive = /^(?:ns|namespaces?|no|nodes?|pv|persistentvolumes?|pvc|persistentvolumeclaims?|sc|storageclass(?:es)?|volumeattachments?|volumesnapshot(?:s|contents?|class(?:es)?)?|crds?|customresourcedefinitions?|secrets?|sa|serviceaccounts?|(?:cluster)?role(?:binding)?s?)$/i;
 
+function exactFields(value: unknown, ...keys: string[]): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && Object.keys(value).length === keys.length &&
+    keys.every(key => Object.hasOwn(value, key));
+}
+
+function routinePatch(args: ParsedArgs): boolean {
+  if (!args.only(...routineFlags, "-o", "--output", "--type", "-p", "--patch")) return false;
+  const bodies = args.values("-p", "--patch");
+  const types = args.values("--type");
+  if (bodies.length !== 1 || types.length > 1) return false;
+  const type = types[0] ?? "strategic";
+  let patch: unknown;
+  try { patch = JSON.parse(bodies[0]); } catch { return false; }
+
+  if (type === "json") {
+    if (!Array.isArray(patch) || !patch.length || patch.length > 3) return false;
+    const path = patch.at(-1)?.path;
+    if (typeof path !== "string" || !/^\/spec\/template\/spec\/containers\/(?:0|[1-9]\d*)\/image$/.test(path)) return false;
+    for (let i = 0; i < patch.length; i++) {
+      const op = patch[i];
+      const last = i === patch.length - 1;
+      if (!exactFields(op, "op", "path", "value") || op.op !== (last ? "replace" : "test") || typeof op.value !== "string") return false;
+      if (op.path === path) {
+        if (!literalImage.test(op.value)) return false;
+      } else if (last || op.path !== path.replace(/image$/, "name") || !resourceName.test(op.value)) return false;
+    }
+  } else {
+    if ((type !== "merge" && type !== "strategic") || !exactFields(patch, "spec") || !exactFields(patch.spec, "replicas")) return false;
+    const replicas = patch.spec.replicas;
+    if (typeof replicas !== "number" || !Number.isSafeInteger(replicas) || replicas < 1) return false;
+  }
+  // These shapes contain no whitespace in strings. Reject duplicate keys that JSON.parse silently discarded.
+  return JSON.stringify(patch) === bodies[0].replace(/\s/g, "");
+}
+
+// A single resource can be spelled either TYPE NAME or TYPE/NAME. Never infer
+// eligibility from "change": that includes deletes, arbitrary execs and patches.
+function routineKubectl(args: ParsedArgs): boolean {
+  const [verb, action] = args.pos;
+  if (verb === "exec") {
+    const [program, path] = args.tail;
+    return args.pos.length === 2 && /^(?:(?:pod|po|deploy|deployment)\/)?[a-z0-9][a-z0-9.-]*$/.test(action) &&
+      args.only(...routineFlags, "--container", "-c") &&
+      ((args.tail.length === 1 && /^(?:hostname|id|whoami|pwd|uname)$/.test(program)) ||
+       (args.tail.length === 2 && program === "cat" && /^\/etc\/(?:os-release|hostname)$/.test(path)));
+  }
+  if (args.tail.length) return false;
+  const output = args.last("-o", "--output");
+  if (output !== undefined && !/^(?:name|json|yaml|wide)$/.test(output)) return false;
+  if (verb === "cordon" || verb === "uncordon") {
+    return args.pos.length === 2 && resourceName.test(action) && args.only(...routineFlags);
+  }
+  if (verb === "create") {
+    return /^(?:namespace|ns|configmap|cm)$/.test(action) && args.pos.length === 3 &&
+      resourceName.test(args.pos[2]) && args.only(...routineFlags, "-o", "--output");
+  }
+  const setImage = verb === "set" && action === "image";
+  if (!setImage && !/^(?:rollout|scale|label|annotate|patch)$/.test(verb)) return false;
+  const start = verb === "rollout" || setImage ? 2 : 1;
+  const first = args.pos[start] ?? "";
+  const slash = first.indexOf("/");
+  const kind = slash < 0 ? first : first.slice(0, slash);
+  const name = slash < 0 ? args.pos[start + 1] : first.slice(slash + 1);
+  const end = start + (slash < 0 ? 2 : 1);
+  if (!name || !resourceName.test(name)) return false;
+  const workload = /^(?:deploy(?:ments?)?|sts|statefulsets?|ds|daemonsets?)(?:\.apps)?$/.test(kind);
+  if (verb === "label" || verb === "annotate") {
+    return (workload || /^(?:po|pods?|svc|services?|cm|configmaps?)$/.test(kind)) &&
+      args.pos.length === end + 1 && /^(?:app\.kubernetes\.io\/)?[\w.-]+=[\w.-]+$/.test(args.pos[end]) &&
+      args.only(...routineFlags, "-o", "--output", "--overwrite");
+  }
+  if (!workload) return false;
+  if (setImage) {
+    if (args.pos.length !== end + 1 || !args.only(...routineFlags, "-o", "--output", "--field-manager")) return false;
+    const assignment = args.pos[end];
+    const eq = assignment.indexOf("=");
+    return eq > 0 && resourceName.test(assignment.slice(0, eq)) && literalImage.test(assignment.slice(eq + 1));
+  }
+  if (args.pos.length !== end) return false;
+  if (verb === "patch") return routinePatch(args);
+  if (verb === "rollout") {
+    return /^(?:restart|pause|resume)$/.test(action) && args.only(...routineFlags, "-o", "--output", "--field-manager");
+  }
+  const replicas = args.last("--replicas") ?? "";
+  const current = args.last("--current-replicas");
+  return /^[1-9]\d*$/.test(replicas) && (current === undefined || (/^\d+$/.test(current) && Number(replicas) >= Number(current))) &&
+    args.only(...routineFlags, "-o", "--output", "--replicas", "--current-replicas", "--resource-version");
+}
+
 function kubectl(args: ParsedArgs): Intent | undefined {
   const [verb, action] = args.pos;
   if (!verb || /^(?:get|describe|logs|top|explain|api-resources|api-versions|version|cluster-info|diff|events|wait|port-forward|kustomize|completion|options|help)$/.test(verb)) return;
@@ -121,7 +214,7 @@ function kubectl(args: ParsedArgs): Intent | undefined {
     }
     if (kind.includes("$")) return unknown;
   }
-  return change;
+  return routineKubectl(args) ? routine : change;
 }
 
 function release(args: ParsedArgs, helmfile: boolean): Intent | undefined {
@@ -148,6 +241,11 @@ function flux(args: ParsedArgs): Intent | undefined {
   if (!/^(?:reconcile|suspend|resume|create|delete|install|uninstall|bootstrap)$/.test(verb)) return unknown;
   if ((verb === "create" || verb === "install") && affirmative(args, "--export")) return;
   if (verb === "uninstall" || verb === "delete" || selected(args)) return { risk: "destructive", reason: "removes Flux resources or changes a selection" };
+  if (!args.tail.length && args.only(...routineFlags)) {
+    if (verb === "suspend" && args.pos.length === 3 && /^(?:helmrelease|kustomization)$/.test(args.pos[1]) && resourceName.test(args.pos[2])) return routine;
+    if (/^(?:suspend|resume|reconcile)$/.test(verb) && args.pos.length === 4 && args.pos[1] === "source" &&
+        /^(?:git|helm|oci|bucket)$/.test(args.pos[2]) && resourceName.test(args.pos[3])) return routine;
+  }
   return change;
 }
 

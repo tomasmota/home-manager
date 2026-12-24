@@ -168,7 +168,9 @@ additional background, never implicitly the session's current work item.
 ## Infrastructure guard
 
 - [`guard.ts`](guard.ts) checks cloud and infrastructure commands in `bash` and `eval` with your normal credentials. It is not a sandbox and cannot reliably detect arbitrary code or SDK calls.
-- Destructive production operations, switches to production and organization-wide GCP changes are blocked. Other risky calls require one-time human approval; timeouts, unattended runs and subagents cannot approve them.
+- Destructive production operations, switches to production and organization-wide GCP changes are blocked. Unattended runs and subagents cannot approve guarded calls or use automatic review.
+- In the interactive main session, the guard asks `openai-codex/gpt-6.3-astra` (medium) to review the command, location, guard reason, tool intent and a few recent user requests. **Looks good** lets just this call proceed without prompting only when every change is recognized as non-destructive and explicitly targets a known environment, such as a named deployment restart in control or production.
+- Other guarded calls, including deletions, require explicit one-time approval. A missing or timed-out review never grants approval. Use **View full script** to inspect long commands; if review is unavailable, you must inspect them before approving.
 - `/guard on` is the default. `/guard off` skips approval only for IaC and destructive operations with explicitly safe targets (e.g. dev or playground). Control, unknown or implicit targets and context switches stay guarded.
 - `default.nix` uses native `bash.patterns` denies for organization-wide GCP changes (organizations, folders, org-policies, billing, VPC-SC), project/repository deletion, credential loss and force-pushing main/master; other tools remain `yolo`.
 

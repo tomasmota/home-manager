@@ -54,8 +54,11 @@ function endpoint(raw: string, method: string): Intent | undefined {
       }
     }
     if (/:(destroy|purge|bulkDelete|truncate|flush)$/.test(path)) return { risk: "destructive", targets: [project] };
-    if (method === "POST" && ((service === "compute" && /\/instances\/[^/]+\/(start|stop|reset)$/.test(path)) ||
-        (service === "pubsub" && /\/topics\/[^/]+:publish$/.test(path)))) return { risk: "change", targets: [project] };
+    if (method === "POST" && service === "compute" && /\/instances\/[^/]+\/(start|stop|reset)$/.test(path)) {
+      const autoEligible = /^https:\/\/compute\.googleapis\.com\/compute\/v1\/projects\/[\w-]+\/zones\/[\w-]+\/instances\/[\w-]+\/start$/.test(raw);
+      return { risk: "change", targets: [project], autoEligible };
+    }
+    if (method === "POST" && service === "pubsub" && /\/topics\/[^/]+:publish$/.test(path)) return { risk: "change", targets: [project] };
   }
   return { risk: "ask", reason: "Google Cloud API mutation" };
 }
@@ -64,13 +67,27 @@ export function cloudHttp({ tool, args }: Command): Intent | undefined {
   if (tool !== "curl") return;
   let approval: Intent | undefined;
   let guarded: Intent | undefined;
+  let eligible = true;
   // --next resets request options. A later transfer must not mask an earlier denial.
   for (let start = 0, end = 0; end <= args.length; end++) {
     if (end < args.length && args[end] !== "--next" && args[end] !== "-:") continue;
     const transfer = args.slice(start, end);
-    for (let i = 0; i < transfer.length; i++) transfer[i] = transfer[i].replace(/^-[fsSkLviqNg46]+(?=[XHTdFIG])/, "-");
+    for (let i = 0; i < transfer.length; i++) {
+      // The short-option normalization below can hide redirects or disabled TLS checks.
+      if (/^-[fsSkLviqNg46]*[kL]/.test(transfer[i])) eligible = false;
+      transfer[i] = transfer[i].replace(/^-[fsSkLviqNg46]+(?=[XHTdFIG])/, "-");
+    }
     start = end + 1;
     const opts = parseArgs(transfer, VALUES);
+    const urls = [...opts.pos, ...opts.tail, ...opts.values("--url")];
+    const headers = opts.values("-H", "--header");
+    // Check even transfers that have no static finding (e.g. GET with file output).
+    if (!urls.length || !urls.every(url => /^https:\/\/[\w.-]+\.googleapis\.com\/[\w./:-]+$/.test(url)) ||
+        !opts.only("-X", "--request", "--url", "-s", "-S", "-sS", "-f", "-fsS", "--silent", "--show-error", "--fail",
+          "-H", "--header", "-d", "--data", "--data-raw", "--json", "-I", "--head") ||
+        opts.values("-X", "--request").length > 1 ||
+        headers.some(h => !/^(?:authorization|content-type|accept):[^\r\n$]*$/i.test(h)) ||
+        opts.values(...DATA).some(body => body !== "" && body !== "{}")) eligible = false;
     let method = opts.last("-X", "--request")?.toUpperCase();
     if (!method) {
       if (opts.has("-T", "--upload-file")) method = "PUT";
@@ -81,12 +98,13 @@ export function cloudHttp({ tool, args }: Command): Intent | undefined {
     }
     if (method === "GET" || method === "HEAD") continue;
     if (method === "POST") {
-      for (const header of opts.values("-H", "--header")) {
+      for (const header of headers) {
         if (/^x-http-method-override:\s*delete\s*$/i.test(header)) method = "DELETE";
       }
     }
-    for (const raw of [...opts.pos, ...opts.tail, ...opts.values("--url")]) {
+    for (const raw of urls) {
       const intent = endpoint(raw, method);
+      if (!intent?.autoEligible) eligible = false;
       if (!intent) continue;
       // Compare transfers independently: a dev deletion and a prod write are not a prod deletion.
       const level = decide(tool, intent, false)?.level;
@@ -95,5 +113,6 @@ export function cloudHttp({ tool, args }: Command): Intent | undefined {
       else if (intent.risk === "destructive") guarded = intent;
     }
   }
-  return approval ?? guarded;
+  const best = approval ?? guarded;
+  return best?.autoEligible && !eligible ? { ...best, autoEligible: false } : best;
 }

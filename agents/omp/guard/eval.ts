@@ -1,5 +1,5 @@
 import { basename, resolve } from "node:path";
-import { strongest, type Finding } from "./policy.ts";
+import { strongest, type Finding, type ReviewScope } from "./policy.ts";
 import { interpreter, uvRun } from "./wrappers.ts";
 
 // Group delimiters once. Only calls, not arbitrary strings that resemble commands,
@@ -7,7 +7,7 @@ import { interpreter, uvRun } from "./wrappers.ts";
 type Token = { key: string; body?: Token[]; parts?: (string | Token[])[]; raw?: string[]; indented?: boolean };
 const limit = Symbol("analysis limit");
 
-function tokenize(code: string): Token[] {
+function tokenize(code: string, scope?: ReviewScope): Token[] {
   const atom = /[^\S\n]+|\\\r?\n|#.*|\/\/.*|\/\*|[frbu]{0,2}("""|'''|["'`])|[\w$]+|\.\.\.|\*\*|\?\.|===?|!==?|\?\?=|\|\|=|&&=|[<>=!+\-*/%|&?]=|[\s\S]/iy;
   if (code.length > 256 * 1024) throw limit;
   let i = 0, remaining = 32768;
@@ -20,7 +20,9 @@ function tokenize(code: string): Token[] {
       atom.lastIndex = i;
       const [key, quote] = atom.exec(code)!;
       i = atom.lastIndex;
-      if (key === end) break;
+      if (key === end) return result;
+      // Preserve the best-effort scan for denials even on malformed input.
+      if (scope && (key === ")" || key === "]" || key === "}")) scope.eligible = false;
       // The Python runner hands ! lines and %%bash bodies directly to a shell.
       // Consume the payload here, outside strings/comments, before lexing its quotes.
       if (depth === 0 && (key === "!" || key === "%")) {
@@ -46,6 +48,7 @@ function tokenize(code: string): Token[] {
       }
       if (key === "/*") {
         const close = code.indexOf("*/", i);
+        if (scope && close < 0) scope.eligible = false;
         i = close < 0 ? code.length : close + 2;
       } else if (quote) {
         const parts: (string | Token[])[] = [];
@@ -76,6 +79,7 @@ function tokenize(code: string): Token[] {
             chunk = "";
           } else chunk += code[i++];
         }
+        if (scope && i >= code.length) scope.eligible = false;
         chunks?.push(code.slice(from, i));
         i += quote.length;
         parts.push(chunk);
@@ -90,6 +94,7 @@ function tokenize(code: string): Token[] {
         result.push(indented ? { key, indented } : { key });
       }
     }
+    if (scope && end) scope.eligible = false;
     return result;
   }
   return scan("", 0);
@@ -116,6 +121,7 @@ const kubeData = /^(?:--(?:field-selector|selector|sort-by)|-l|(?:--output=|-o=)
 const envName = /^(?:process\.env|Bun\.env|os\.environ)$/;
 const scalar = (v: Value | undefined) => typeof v === "string" ? v : unknown;
 const library = (name: string) => name === "bun" ? "Bun" : name.replace(/^node:/, "");
+const runnerModule = /^(?:os|subprocess|asyncio|(?:node:)?child_process|bun)$/;
 const shell = /^(?:(?:globalThis\.)?sh|__omp_shell|\$|Bun\.\$|os\.(?:system|popen)|asyncio\.create_subprocess_shell|subprocess\.(?:getoutput|getstatusoutput)|(?:child_process\.)?exec(?:Sync)?)$/;
 const argv = /^(?:subprocess\.(?:run|call|check_call|check_output|Popen)|Bun\.spawn(?:Sync)?)$/;
 const node = /^(?:child_process\.)?(?:spawn|execFile)(?:Sync)?$/;
@@ -178,6 +184,7 @@ export function inspectEval(
   code: string,
   cwd: string,
   inspect: (source: string | string[], dir?: string) => Finding | undefined,
+  scope?: ReviewScope,
 ): Finding | undefined {
   const aliases = new Map<string, string>();
   const bindings = new Map<string, Value>();
@@ -193,7 +200,10 @@ export function inspectEval(
     budget -= size;
     if (budget < 0) throw limit;
   }
-  function record(next: Finding | undefined) { finding = strongest(finding, next); }
+  function record(next: Finding | undefined) {
+    if (scope && next === unresolved) scope.eligible = false;
+    finding = strongest(finding, next);
+  }
 
   function keyOf(t: Token): string {
     if (!t.parts) return t.key;
@@ -233,16 +243,19 @@ export function inspectEval(
   }
   function imports(ts: Token[]) {
     if (ts[0].key === "from" && ts[2]?.key === "import") {
+      if (scope && !runnerModule.test(ts[1].key)) scope.eligible = false;
       bindNames(ts[1].key, ts[3]?.body ?? ts.slice(3));
     } else if (ts[0].key === "import" && ts[1]?.key !== "(") {
       const from = ts.findIndex(t => t.key === "from");
       if (from > 1 && ts[from + 1]?.parts) {
+        if (scope && !runnerModule.test(keyOf(ts[from + 1]))) scope.eligible = false;
         const module = library(keyOf(ts[from + 1]));
         for (const item of split(ts.slice(1, from), ",")) {
           if (item[0].body) bindNames(module, item[0].body);
           else aliases.set(item.at(-1)!.key, module);
         }
       } else for (const item of split(ts.slice(1), ",")) {
+        if (scope && (!runnerModule.test(item[0].key) || item[1]?.key === ".")) scope.eligible = false;
         if (item[1]?.key === "as" && item[2]) aliases.set(item[2].key, item[0].key);
       }
     }
@@ -368,6 +381,17 @@ export function inspectEval(
     }
     const text = typeof source === "string" ? source : source.join(" ");
     spend(text.length);
+    if (scope) {
+      // Even unresolved data arguments, callbacks and executable overrides
+      // matter for permission to run the *whole* cell without confirmation.
+      if (!text || text.includes("$__eval_") || args.some(v => typeof v === "string" && v.includes("$__eval_"))) scope.eligible = false;
+      for (const [key, v] of options) {
+        if (key === "command" || key === "args" || key === "cmd") continue;
+        if (typeof v !== "string" || v.includes("$__eval_") ||
+            !/^(?:i|cwd|timeout|check|capture_output|text|encoding|stdin|stdout|stderr|shell)$/.test(key) ||
+            (key === "shell" && !/^(?:true|false)$/i.test(v))) scope.eligible = false;
+      }
+    }
     const head = typeof source === "string" ? source.trimStart().split(/\s+/, 1)[0] : source[0];
     const suspected = infra.test(text);
     sawInfra ||= suspected;
@@ -400,8 +424,18 @@ export function inspectEval(
       if (finding?.level === "deny") return;
       if (statements) imports(line);
       for (const ts of split(line, ",")) {
+        // A call (including computed members and tagged templates) is opaque
+        // unless its callee was resolved below. Still visit every argument.
+        let inspected: Token | undefined;
         for (let i = 0; i < ts.length; i++) {
           const t = ts[i];
+          if (scope && (t.key === "(" || t.key === "`") && t !== inspected && (i > 0 || statements)) {
+            const prev = ts[i - 1]?.key;
+            const load = (prev === "require" || prev === "import") && t.body?.length === 1 &&
+              t.body[0].parts && runnerModule.test(keyOf(t.body[0]));
+            if (!load && prev !== "=" && prev !== ":") scope.eligible = false;
+          }
+          if (scope && /^(?:new|class|function|def|del|delete|\.\.\.|\*\*)$/.test(t.key)) scope.eligible = false;
           if (t.body) visit(t.body, t.key === "{", true);
           if (t.parts) for (const p of t.parts) if (typeof p !== "string") visit(p);
           const runner = runners.get(t.key);
@@ -428,6 +462,7 @@ export function inspectEval(
           const remove = ts[i - 1]?.key === "delete" || ts[i - 1]?.key === "del";
           const dot = name.lastIndexOf(".");
           const parent = name.slice(0, dot), field = name.slice(dot + 1);
+          if (scope && assign && (end > i + 1 || ts[end + 1]?.key === ">")) scope.eligible = false;
           if (assign) spend(ts.length - end);
           if (envName.test(name) && end > i + 1 && (assign || remove)) {
             const replacement = remove ? undefined : value(ts.slice(end + 1));
@@ -479,7 +514,12 @@ export function inspectEval(
           }
           if (next?.key !== "(" && next?.key !== "`") continue;
           if (executable(name)) {
+            inspected = next;
+            if (scope && bindings.has(t.key) && !aliases.has(t.key)) scope.eligible = false;
             if (!forwarded.has(next)) execute(name, next);
+          } else if (scope && next.body && /^(?:print|console\.(?:log|info|warn|error))$/.test(name) && !bindings.has(t.key) &&
+                     !next.body.some(t => t.key === "file")) {
+            inspected = next;
           } else if (next.body && /^(?:push|append|extend|splice|unshift|pop|shift|reverse|sort)$/.test(field) && Array.isArray(bindings.get(parent))) {
             const base = value([t]) as string[];
             const items = split(next.body, ",");
@@ -510,7 +550,7 @@ export function inspectEval(
     }
   }
   try {
-    const tokens = tokenize(code);
+    const tokens = tokenize(code, scope);
     infraInCell = infra.test(code);
     if (code.includes("Bun") && code.includes("spawn")) {
       for (const line of split(tokens, ";")) {
@@ -524,6 +564,7 @@ export function inspectEval(
     if (infraInCell) for (const runner of runners.values()) if (!runner.used) record(unresolved);
   } catch (error) {
     if (error !== limit) throw error;
+    if (scope) scope.eligible = false;
     if (sawInfra || infra.test(code)) record({ level: "ask", reason: "eval exceeds the infrastructure analysis limit" });
   }
   return finding;
