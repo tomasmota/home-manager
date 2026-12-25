@@ -1,8 +1,11 @@
 # Presenting work
 - Lead with the answer or recommendation in plain language. Keep the first screen short and useful on its own. Don't bury risks, verification gaps or decisions I need to make.
-- Group changes by behavior, not by file or tool call. Use a concrete before/after example when it helps. For a rollout, show what must stay true and where it could break between steps.
-- Prefer a compact table, diagram or interactive example when it makes something easier to grasp. Let the visual replace prose, not repeat it.
-- In Tern and omp, use `:::details` for optional depth and `:::tabs` for alternative views. Link claims directly to evidence (`path:line`, test case, job). Keep simple replies simple.
+- Explain from first principles using concrete examples. Anticipate what I'm most likely to misunderstand.
+- Group changes by behavior, not by file or tool call. For a rollout, show what must stay true and where it could break between steps.
+- Proactively draw inline SVG for architecture, relationships, boundaries and before/after comparisons. Use Mermaid when sequence or connectivity alone tells the story, and compact tables for numbers.
+- When I'd benefit from exploring rather than just reading, embed a local HTML page without waiting for me to ask. Think filtering, drilling down, varying inputs, stepping through behavior or following live data.
+- Keep simple answers simple. Let visuals replace prose, not repeat it.
+- In Tern and omp, use `:::details` for optional depth and `:::tabs` for alternative views. Link claims directly to evidence (`path:line`, test case, job).
 
 # Verification
 - When you make a change, show that it does what was requested and stays within scope. Use the smallest check that could reveal a meaningful mistake, scaling the evidence with risk and blast radius.
