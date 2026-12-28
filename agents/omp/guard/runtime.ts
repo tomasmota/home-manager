@@ -1,5 +1,23 @@
+import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import type { Env, Runtime, RuntimeContext } from "./policy.ts";
+import { fileURLToPath } from "node:url";
+import { environment, type Env, type Runtime, type RuntimeContext } from "./policy.ts";
+
+export function executable(name: "gcloud" | "kubectl"): string {
+  const path = fileURLToPath(new URL(`../${name}`, import.meta.url));
+  return path.startsWith("/nix/store/") ? path : name;
+}
+
+// Trust only the installed context mapping, never a kubeconfig supplied by the
+// inspected command. This is a local config read, not a call to the API server.
+export function clusterFor(context: string): string | undefined {
+  const result = spawnSync(executable("kubectl"), ["--context", context, "config", "get-contexts", context, "--no-headers"], {
+    encoding: "utf8", timeout: 2000, maxBuffer: 4096, stdio: ["ignore", "pipe", "ignore"],
+  });
+  if (result.status !== 0) return;
+  const [name, cluster] = result.stdout.trim().replace(/^\*\s+/, "").split(/\s+/);
+  return name === context ? cluster : undefined;
+}
 
 function expandHome(path: string, env: Env): string {
   return env.HOME && (path === "~" || path.startsWith("~/")) ? env.HOME + path.slice(1) : path;
@@ -80,8 +98,17 @@ function gcloudProject(env: Env, configName?: string, gcloudDir?: string): strin
 
 export function runtimeFor(input: RuntimeContext = {}): Runtime {
   const env = input.env ?? process.env;
+  let ai: string | null | undefined;
   return {
     env,
+    aiCluster: input.aiCluster ?? (() => {
+      if (ai === undefined) {
+        const cluster = env === process.env && !env.KUBECONFIG ? clusterFor("ai") : undefined;
+        ai = cluster && /^gke_[a-z][a-z0-9-]+_[a-z0-9-]+_ai$/.test(cluster) &&
+          !/^(?:prod|control)$/.test(environment(cluster)) ? cluster : null;
+      }
+      return ai ?? undefined;
+    }),
     kubeContext: input.kubeContext ?? (path => kubeContext(env, path)),
     gcloudProject: input.gcloudProject ?? ((name, dir) => gcloudProject(env, name, dir)),
   };

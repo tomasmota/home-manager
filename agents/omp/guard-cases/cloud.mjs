@@ -3,6 +3,13 @@ const allow = verdict("allow");
 const ask = verdict("ask");
 const deny = verdict("deny");
 const safeDestructive = verdict("ask", "allow");
+const version = "1.33.5-gke.1234567";
+const output = "--quiet --async --format='json(name,status,operationType,targetLink)'";
+const upgrade = "gcloud container clusters upgrade main --project example-playground --region us-central1";
+const pinned = `${upgrade} --cluster-version=${version}`;
+const nap = "gcloud container clusters update playground --project=example-playground --region=us-central1 --autoprovisioning-config-file";
+const enforcement = '{"autoprovisioningRestrictionConfig":{"serviceAccountPermissionCheck":"ENABLED"}}';
+const troubleshoot = "gcloud policy-troubleshoot iam //cloudresourcemanager.googleapis.com/projects/example-prod";
 
 export default [
   // Read verbs stay reads even when an argument, filter or resource name looks like a write.
@@ -32,6 +39,106 @@ export default [
     "gcloud access-context-manager perimeters list --policy=123456789012",
     "gcloud scc muteconfigs list --organization=123456789012",
   ),
+
+  // Only these command paths are lookups, even when the operation ID is supplied by a loop.
+  ...allow(
+    "gcloud container operations wait operation-123 --project example-prod --location=us-central1 --quiet",
+    "gcloud --project=example-control beta container operations wait operation-abc -z us-central1-a --format json",
+    'while read -r op; do gcloud container operations wait "$op" --project example-prod --region us-central1; done',
+    'for project in example-prod example-control; do gcloud container get-server-config --project "$project" --zone us-central1-a --format="value(validMasterVersions)"; done',
+    "gcloud --configuration blue container get-server-config --flatten=channels --filter 'channels.channel=REGULAR' --limit 1",
+    `${troubleshoot} --project example-prod --permission container.clusters.update --principal-email=operator@example.invalid --format=json`,
+    `${troubleshoot} --principal-email operator@example.invalid --permission=container.clusters.get --request-time 2026-01-01T00:00:00Z`,
+  ),
+  ...ask(
+    "gcloud compute operations wait operation-123 --project example-dev",
+    "gcloud container clusters wait operation-123 --project example-dev",
+    "gcloud container clusters get-server-config --project example-dev",
+    "gcloud policy-troubleshoot iam list --project example-dev",
+    "gcloud container operations wait --project example-dev",
+    "gcloud container operations wait one two --project example-dev",
+    "gcloud container operations wait one --project example-dev --flags-file=options.yaml",
+    "gcloud container get-server-config --region us-central1 --zone us-central1-a",
+    "gcloud container get-server-config --project example-dev --flags-file options.yaml",
+    "gcloud container get-server-config --project example-dev --unknown",
+    `${troubleshoot} --principal-email operator@example.invalid --permission container.clusters.get --flags-file=options.yaml`,
+    `${troubleshoot} --principal-email operator@example.invalid --permission`,
+  ),
+
+  // A rollout must name a single cluster, stage and fully pinned version.
+  ...allow(
+    `${pinned} --master ${output}`,
+    `${pinned} --node-pool=workers ${output}`,
+    `gcloud --project=example-dev container clusters upgrade main --zone=us-central1-a --cluster-version ${version} --node-pool workers -q --async --format 'json(name,status,operationType,targetLink)'`,
+    `gcloud container clusters upgrade --master --cluster-version ${version} main --location us-central1 --project example-dev`,
+    "gcloud container clusters update main --project example-dev --region us-central1 --update-labels owner=team",
+    `${nap}=- --quiet --async --format='json(name,status,operationType,targetLink)' <<< '${enforcement}'`,
+    `${nap} - <<< '${enforcement}'`,
+    "gcloud container node-pools update workers --cluster main --project example-playground --location us-central1 --enable-autoupgrade",
+  ),
+  ...ask(
+    `gcloud container clusters upgrade main --project example-prod --region us-central1 --cluster-version ${version} --master ${output}`,
+    `gcloud container clusters upgrade main --project example-control --region us-central1 --cluster-version ${version} --node-pool workers`,
+    `gcloud container clusters upgrade main --configuration green --region us-central1 --cluster-version ${version} --master`,
+    `gcloud container clusters upgrade main --project example-dev --cluster-version ${version} --master`,
+    `gcloud container clusters upgrade main-prod --project example-dev --region us-central1 --cluster-version ${version} --master`,
+    `gcloud container clusters upgrade projects/example-prod/locations/us-central1/clusters/main --project example-dev --region us-central1 --cluster-version ${version} --master`,
+    `gcloud container clusters upgrade main --project "$PROJECT" --region us-central1 --cluster-version ${version} --master`,
+    `gcloud compute instances upgrade main --project example-dev --zone us-central1-a --cluster-version ${version} --master`,
+    `${upgrade} --master`,
+    `${upgrade} --master --cluster-version latest`,
+    `${upgrade} --master --cluster-version=1.33.5`,
+    `${upgrade} --master --cluster-version="$VERSION"`,
+    pinned,
+    ...["--master --node-pool workers", "--master=false", "--master --master", "--node-pool", "--node-pool=",
+      "--node-pool=one,two", "--node-pool=one --node-pool=two", "--node-pool=$POOL", "--node-pool=workers-control",
+      "--node-pool=projects/example-control/locations/us-central1/clusters/main/nodePools/workers",
+      "--master --flags-file=options.yaml", "--master --configuration blue", "--master --project=example-dev",
+      "--master --zone us-central1-a", `--master --cluster-version ${version}`, "--master --cluster=other",
+      "--master --impersonate-service-account=operator@example.invalid", "--master --format", "--master extra",
+      "--master -- other", "--node-pool workers --image-type COS_CONTAINERD", "--node-pool workers --force",
+      "--node-pool workers --max-unavailable-upgrade=5"].map(flags => `${pinned} ${flags}`),
+    `CLOUDSDK_CORE_PROJECT=example-prod ${pinned} --master`,
+    `CLOUDSDK_API_ENDPOINT_OVERRIDES_CONTAINER=https://other.invalid ${pinned} --master`,
+    "gcloud container clusters update main-control --project example-playground --region us-central1 --enable-autoscaling",
+    "gcloud container node-pools update workers --cluster main-prod --project example-dev --region us-central1 --enable-autoupgrade",
+    "gcloud container clusters update main --project example-prod --project example-dev --region us-central1",
+    "gcloud container clusters update main --project example-dev --configuration blue --region us-central1",
+    "gcloud container clusters resize main --project example-dev --region us-central1 --node-pool projects/example-prod/locations/us-central1/clusters/main/nodePools/workers --num-nodes 2",
+    "gcloud container node-pools update workers --project example-dev --cluster=projects/example-prod/locations/us-central1/clusters/main --region us-central1",
+    "gcloud container clusters update main --project example-dev --region us-central1 --flags-file options.yaml",
+    `${nap}=-`,
+    `${nap}=- <<< "$CONFIG"`,
+    `${nap}=settings.yaml <<< '${enforcement}'`,
+    `${nap}=- <<< '${enforcement.replace("ENABLED", "DISABLED")}'`,
+    `${nap}=- <<< '${enforcement.slice(0, -1)},"serviceAccount":"other"}'`,
+    `${nap.replace("example-playground", "example-prod")}=- <<< '${enforcement}'`,
+  ),
+
+  // A trusted AI context identifies just one GKE cluster, not a project or a name pattern.
+  ...allow(
+    `gcloud container clusters upgrade ai --project example-lab --location us-central1 --cluster-version ${version} --master ${output}`,
+    `gcloud container clusters upgrade ai --project example-lab --region us-central1 --cluster-version ${version} --node-pool workers`,
+    "gcloud container clusters update ai --project example-lab --region us-central1 --update-labels owner=team",
+    "gcloud container clusters resize ai --project example-lab --region us-central1 --node-pool workers --num-nodes 3",
+    "gcloud container node-pools update workers --project example-lab --cluster ai --location us-central1 --enable-autoscaling --min-nodes 1 --max-nodes 3",
+  ).map(entry => ({ ...entry, runtime: "ai" })),
+  ...ask(
+    "gcloud container clusters update main --project example-lab --region us-central1 --update-labels team=ai",
+    "gcloud container clusters update ai --project example-lab --region us-east1 --enable-autoscaling",
+    "gcloud container clusters update ai --project example-lab --region us-central1 --zone us-central1-a",
+    "gcloud container clusters update ai --project example-lab --location us-central1 --cluster other",
+    "gcloud container clusters operations update ai --project example-lab --location us-central1",
+    "gcloud container node-pools update main --cluster ai --project example-lab --region us-central1 --node-pool other",
+    "gcloud container clusters update ai --project example-lab --location us-central1 --flags-file=options.yaml",
+    "gcloud container clusters update ai --project example-lab --location us-central1 --configuration green",
+    "gcloud container clusters update ai --project example-lab --enable-autoscaling",
+    "gcloud container clusters update ai --project example-prod --region us-central1 --enable-autoscaling",
+    `gcloud container clusters upgrade ai --project other-lab --location us-central1 --cluster-version ${version} --master`,
+    "gcloud compute instances start ai --project example-lab --zone us-central1-a",
+    "gcloud container node-pools update ai --project example-lab --cluster other --location us-central1 --enable-autoupgrade",
+  ).map(entry => ({ ...entry, runtime: "ai" })),
+  ...ask("gcloud container clusters update ai --project example-lab --region us-central1 --enable-autoscaling"),
 
   // A named configuration can resolve to an environment quite unrelated to its spelling.
   ...allow(
@@ -84,12 +191,14 @@ export default [
     "gcloud compute networks delete sandbox --project example-dev",
   ),
   ...ask(
-    "gcloud container node-pools delete jobs --cluster main --zone us-central1-a --project example-control",
     "gcloud compute instance-groups managed delete batch --zone us-central1-a",
     "gcloud compute instances delete worker --keep-disks all --project example-prod --zone us-central1-a",
   ),
   ...deny(
     "gcloud beta container node-pools delete batch --project example-prod --cluster main --region us-central1",
+    "gcloud container node-pools delete jobs --cluster main --zone us-central1-a --project example-control",
+    "gcloud container node-pools delete jobs --cluster main-control --project example-dev --zone us-central1-a",
+    "gcloud container clusters delete main --project example-prod --project example-dev --region us-central1",
     "gcloud compute instance-groups managed delete workers --region us-central1 --configuration blue",
     "gcloud compute instance-groups managed delete-instances workers --instances vm1,vm2 --project example-prod --zone us-central1-a",
     "gcloud compute instance-groups unmanaged delete workers --zone us-central1-a --project example-prod",
@@ -148,19 +257,19 @@ export default [
   // get-credentials switches kubectl's current context, even with an explicit project.
   ...deny(
     "gcloud config configurations activate blue --quiet",
+    "gcloud config configurations activate hub",
+    "gcloud container clusters get-credentials main --zone=us-central1-b --configuration=hub",
     "gcloud --configuration=green config set core/project example-prod",
     "gcloud container clusters get-credentials main --region us-central1 --project=example-prod",
     "gcloud --configuration blue beta container clusters get-credentials main --internal-ip --zone=us-central1-a",
   ),
   ...ask(
     "gcloud config configurations activate green",
-    "gcloud config configurations activate hub",
     "gcloud config configurations activate reports",
     "gcloud config set core/project example-playground",
     "gcloud config unset project",
     "gcloud config set compute/region us-central1",
     "gcloud --project=example-dev container clusters get-credentials main --region=us-central1",
-    "gcloud container clusters get-credentials main --zone=us-central1-b --configuration=hub",
     "gcloud container clusters get-credentials main --location=us-central1",
   ),
   { command: "gcloud container clusters get-credentials main --region=us-central1", runtime: "prod", expect: "deny" },
@@ -208,11 +317,12 @@ export default [
     "gsutil lifecycle set policy.json gs://example-prod-data",
     "gsutil iam ch user:reader@example.invalid:objectViewer gs://example-prod-data",
     "gsutil setmeta -h 'Cache-Control:no-cache' gs://example-prod-site/index.html",
-    "gsutil rm gs://example-control-data/obsolete",
     "gcloud storage rm gs://shared-exports/dev.json",
   ),
   ...deny(
     "gcloud --project=example-dev storage rm gs://example-prod-data/one.csv",
+    "gsutil rm gs://example-control-data/obsolete",
+    "gcloud storage mv gs://example-control-data/obsolete gs://shared-exports/archive",
     "gcloud storage buckets delete gs://example-prod-archive --quiet",
     "gcloud storage rm gs://example-dev-data/a gs://example-prod-data/b",
     "gcloud storage mv gs://example-prod-logs/old.json ./old.json",

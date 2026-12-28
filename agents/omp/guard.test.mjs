@@ -109,7 +109,7 @@ test("surgical production mutations ask in both modes (including wrappers, env v
 
 test("control, unknown and unflagged mutations and context switches stay guarded in both modes", () => {
   for (const command of [
-    "kubectl --context ai apply -f app.yaml",
+    "kubectl --context unknown apply -f app.yaml",
     "kubectl --context isolated-demo delete pod test",
     "gcloud --project=shared-core-123 compute instances create vm",
     "tofu workspace new staging",
@@ -250,7 +250,7 @@ test("nested interpreter depth cannot silently bypass inspection", () => {
   assert.ok(checkEval(`subprocess.run(${JSON.stringify(argv)})`, cwd, false, devRuntime));
 });
 
-function host({ id = "review", entries = [], kind = "main", hasUI = true, reviewer = async () => undefined } = {}) {
+function host({ id = "review", entries = [], kind = "main", hasUI = true, reviewer = async () => undefined, io } = {}) {
   const handlers = {};
   const reviews = [];
   let command;
@@ -275,7 +275,7 @@ function host({ id = "review", entries = [], kind = "main", hasUI = true, review
   installGuard(pi, (ctx, input) => {
     reviews.push({ ctx, input });
     return reviewer(ctx, input);
-  });
+  }, io);
   return {
     handlers, context, session, statuses, reviews,
     command: args => command(args, context),
@@ -321,6 +321,152 @@ test("a previous routine review cannot stand in for missing, uncertain or mismat
   assert.equal(h.reviews.length, 7);
 });
 
+const version = "1.33.4-gke.1234000";
+const upgrade = (pool, env = "prod") => ({
+  command: `gcloud container clusters upgrade ${env} --project=example-${env} --region=us-central1 --cluster-version=${version} ` +
+    `${pool ? `--node-pool=${pool}` : "--master"} --quiet --async --format='json(name,status,operationType,targetLink)'`,
+});
+
+function rolloutHost(...answers) {
+  const live = {
+    id: "cluster-1", name: "prod", location: "us-central1", currentMasterVersion: "1.33.3-gke.1000000", status: "RUNNING",
+    nodePools: ["alpha", "beta"].map(name => ({ name, version: "1.33.3-gke.1000000", status: "RUNNING" })),
+  };
+  const output = {
+    "--raw=/readyz": "ok", nodes: `True v${version}`, node: "alpha true",
+    pod: "pod-uid node-a ReplicaSet web-123 rs-uid", replicaset: "rs-uid Deployment 2 2 2 2",
+  };
+  const io = {
+    cluster: async () => live,
+    context: name => name === "prod" ? "gke_example-prod_us-central1_prod" : undefined,
+    kube: async (context, args) => context === "prod" ? output[args[1]] : undefined,
+  };
+  const h = host({ reviewer: async () => routine, io });
+  const prompts = [];
+  h.context.ui.formDialog = async html => {
+    prompts.push(html);
+    return { data: { decision: answers.shift() ?? "reject" } };
+  };
+  return { ...h, live, output, io, prompts };
+}
+
+test("main and workers can do the playground upgrade without review, not protected or mixed upgrades", async () => {
+  for (const kind of ["main", "sub"]) {
+    const h = host({ kind, io: { cluster: async () => undefined }, reviewer: async () => routine });
+    for (const env of ["playground", "dev"]) {
+      assert.equal(await h.call(upgrade(undefined, env)), undefined);
+      assert.equal(await h.call({ command: upgrade("alpha", env).command + " &" }), undefined);
+      assert.equal(await h.call({ command: `kubectl --context ${env} delete pod stuck` }), undefined);
+      assert.equal(await h.call({ command: `gcloud container operations wait operation-1 --project=example-${env} --region=us-central1` }), undefined);
+    }
+    assert.equal(h.reviews.length, 0);
+    for (const command of [
+      upgrade().command, upgrade("alpha", "control").command, `${upgrade("alpha", "dev").command}; ./opaque`,
+      `for x in a b; do ${upgrade("alpha", "dev").command}; done`,
+    ]) assert.equal((await h.call({ command }))?.block, true, command);
+    assert.equal(h.reviews.length, kind === "main" ? 4 : 0);
+  }
+});
+
+test("rollout consent binds cluster, version and original pools; async submission is not readiness", async () => {
+  const { call, prompts, live, reviews, output } = rolloutHost("rollout");
+  assert.equal(await call(upgrade()), undefined);
+  assert.match(prompts[0], /value="reject" checked/);
+  assert.match(prompts[0], /example-prod \/ us-central1 \/ prod.*alpha, beta/);
+  const a = upgrade("alpha");
+  for (const input of [
+    upgrade(), a, upgrade("new-pool"), upgrade("alpha", "control"),
+    { command: a.command.replace(version, "1.33.5-gke.1234000") },
+    { command: a.command.replace("us-central1", "us-east1") },
+    { command: a.command.replace("example-prod", "other-prod") },
+    { command: a.command.replace("upgrade prod", "upgrade other") },
+  ]) assert.equal((await call(input))?.block, true, input.command);
+  live.currentMasterVersion = version;
+  live.status = "RECONCILING";
+  assert.equal((await call(a))?.block, true);
+  live.status = "RUNNING";
+  output["--raw=/readyz"] = undefined;
+  assert.equal((await call(a))?.block, true);
+  output["--raw=/readyz"] = "ok";
+  const [submitted, duplicate] = await Promise.all([call(a), call(a)]);
+  assert.equal(submitted, undefined);
+  assert.equal(duplicate?.block, true);
+  assert.equal((await call(upgrade("beta")))?.block, true);
+  live.nodePools[0].version = version;
+  output.nodes = `True v${version}\nFalse v${version}`;
+  assert.equal((await call(upgrade("beta")))?.block, true);
+  output.nodes = `True v${version}`;
+  live.id = "recreated";
+  assert.equal((await call(upgrade("beta")))?.block, true);
+  live.id = "cluster-1";
+  assert.equal(await call(upgrade("beta")), undefined);
+  assert.equal((await call(upgrade("beta")))?.block, true);
+  assert.equal(prompts.length, 1);
+  assert.equal(reviews.length, 1);
+});
+
+test("rollout consent cannot come from a one-off decision, missing evidence, navigation or an earlier turn", async t => {
+  t.mock.timers.enable({ apis: ["Date"] });
+  for (const reason of ["once", "unavailable", "input", "end", "branch", "expired", "revoke"]) {
+    const h = rolloutHost(reason === "once" ? "approve" : "rollout");
+    if (reason === "unavailable") h.io.cluster = async () => undefined;
+    const result = await h.call(upgrade());
+    if (reason === "unavailable") {
+      assert.equal(result?.block, true);
+      assert.doesNotMatch(h.prompts[0], /value="rollout"/);
+      continue;
+    }
+    assert.equal(result, undefined);
+    h.live.currentMasterVersion = version;
+    if (reason === "input") h.handlers.input({ source: "interactive" });
+    if (reason === "end") h.handlers.agent_end({ willContinue: false });
+    if (reason === "branch") h.handlers.session_branch({}, h.context);
+    if (reason === "expired") t.mock.timers.tick(4 * 60 * 60 * 1000);
+    if (reason === "revoke") await h.command("on");
+    assert.equal((await h.call(upgrade("alpha")))?.block, true, reason);
+    assert.equal(h.prompts.length, 2, reason);
+  }
+});
+
+test("rollout remediation only covers one UID-bound eviction of a replicated Deployment in the draining pool", async () => {
+  const body = JSON.stringify({ apiVersion: "policy/v1", kind: "Eviction", metadata: { name: "web-0", namespace: "shop" },
+    deleteOptions: { preconditions: { uid: "pod-uid" } } });
+  const command = `kubectl --context prod create --raw=/api/v1/namespaces/shop/pods/web-0/eviction -f - <<< '${body}'`;
+  for (const choice of ["rollout", "eviction"]) {
+    const { call, live, output, prompts } = rolloutHost(choice);
+    live.currentMasterVersion = version;
+    assert.equal(await call(upgrade("alpha")), undefined);
+    live.nodePools[0].status = "RECONCILING";
+    if (choice === "rollout") {
+      assert.equal((await call({ command }))?.block, true);
+      continue;
+    }
+    for (const unsafe of [
+      "kubectl --context prod delete pod web-0 -n shop", command.replace("pod-uid", "stale-uid"),
+      command.replace("prod", "control"), `${command}; echo extra`, command.replace("shop", "other"),
+    ]) assert.equal((await call({ command: unsafe }))?.block, true, unsafe);
+    for (const [field, value] of [
+      ["node", "other true"], ["node", "alpha false"], ["pod", "pod-uid node-a StatefulSet db uid"],
+      ["replicaset", "rs-uid Deployment 2 2 2 1"], ["replicaset", "rs-uid Deployment 3 2 2 2"],
+    ]) {
+      const previous = output[field];
+      output[field] = value;
+      assert.equal((await call({ command }))?.block, true, value);
+      output[field] = previous;
+    }
+    const before = prompts.length;
+    assert.equal(await call({ command }), undefined);
+    assert.equal(prompts.length, before);
+    assert.equal((await call({ command }))?.block, true);
+    live.nodePools[0].status = "RUNNING";
+    live.nodePools[0].version = version;
+    output.replicaset = "rs-uid Deployment 2 2 2 1";
+    assert.equal((await call(upgrade("beta")))?.block, true);
+    output.replicaset = "rs-uid Deployment 2 2 2 2";
+    assert.equal(await call(upgrade("beta")), undefined);
+  }
+});
+
 test("a late routine verdict cannot approve a restart after the review deadline", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const late = Promise.withResolvers();
@@ -356,7 +502,7 @@ test("routine advice still requires a decision for destructive, uncertain and mi
   }
   for (const command of [
     "kubectl --context prod delete pod preview",
-    "kubectl --context control delete namespace preview",
+    "kubectl --context control delete pod preview",
     "gcloud --project example-control compute instances delete preview",
     "tofu apply",
     "kubectl rollout restart deployment/web",
@@ -369,7 +515,7 @@ test("routine advice still requires a decision for destructive, uncertain and mi
   ]) await needsApproval({ command });
   for (const other of [
     "kubectl --context dev delete pod preview",
-    "kubectl --context control delete namespace preview",
+    "kubectl --context control delete pod preview",
     "curl -X DELETE https://api.example.invalid/items/preview",
   ]) {
     for (const [first, second] of [[restart.command, other], [other, restart.command]]) {

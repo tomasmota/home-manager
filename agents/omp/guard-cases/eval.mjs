@@ -10,6 +10,8 @@ export default [
 kubectl --context prod delete pvc data
 """)`,
     'await sh("kubectl --context control apply -f api.yaml\\ngcloud auth revoke --all")',
+    'await sh("kubectl --context prod delete pod worker"); await sh("kubectl --context prod delete pod web")',
+    'for (const name of names) await sh("kubectl --context prod delete pod worker")',
     `await sh("kubectl --context prod delete pod stuck")
 await sh("kubectl --context prod delete ns jobs")`,
     `await tool.bash({ i: "Removing namespace", command: "kubectl --context prod delete ns jobs" })`,

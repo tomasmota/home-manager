@@ -100,14 +100,10 @@ export default [
   ...cases("ask", [
     "terraform workspace select dev",
     "tofu workspace select -or-create playground",
-    "terraform workspace select control",
     "tofu workspace select staging",
-    "TF_WORKSPACE=control terraform destroy",
     "TF_WORKSPACE=staging tofu apply",
-    "terraform -chdir=../control apply",
     "tofu -chdir=../qa state rm module.app",
     "cd ../shared && terragrunt run-all apply",
-    "pushd ../control && tfa",
     'tofu -chdir="$STACK_ROOT" apply',
     'TF_WORKSPACE="$ENVIRONMENT" terraform destroy',
     "tfat -target=module.app",
@@ -118,9 +114,15 @@ export default [
     'tofu destroy $EXTRA_ARGS',
     "terragrunt run -- apply -var-file=qa.tfvars",
     "tfa saved.tfplan",
+  ]),
+  ...cases("deny", [
+    "terraform workspace select control",
+    "TF_WORKSPACE=control terraform destroy",
+    "terraform -chdir=../control apply",
+    "pushd ../control && tfa",
     "tofu state mv -state=../control/app.tfstate old new",
   ]),
-  ...cases("ask", [
+  ...cases("deny", [
     "tofu apply saved.tfplan",
     "terragrunt run --all -- destroy",
     "tfat",

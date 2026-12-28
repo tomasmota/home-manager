@@ -3,6 +3,7 @@ export type Env = Record<string, string | undefined>;
 export type RuntimeContext = {
   env?: Env;
   kubeContext?: (kubeconfig?: string) => string | undefined;
+  aiCluster?: () => string | undefined;
   gcloudProject?: (configName?: string, gcloudDir?: string) => string | undefined;
 };
 export type Runtime = Required<RuntimeContext>;
@@ -16,16 +17,20 @@ export type Command = {
   clearEnv?: boolean;
   stdin?: string;
 };
+export type Upgrade = { project: string; location: string; cluster: string; version: string; pool?: string };
 export type Intent = {
   risk: "change" | "destructive" | "switch" | "ask" | "deny";
   autoEligible?: boolean;
+  aiCluster?: boolean;
+  upgrade?: Upgrade;
+  podDelete?: boolean;
   targets?: string[];
   implicit?: string;
   reason?: string;
 };
 
-// Per tool call: no evidence yet, eligible change seen, or permanently vetoed.
-export type ReviewScope = { eligible?: boolean };
+// Unset until the first classified operation. Later commands can only downgrade it.
+export type ReviewScope = { eligible?: "auto" | "prompt" | false; upgrade?: Upgrade };
 
 const PROD = /(?:^|[^a-z0-9])(?:prod(?:uction)?|prd)\d*(?![a-z0-9])/i;
 const CONTROL = /(?:^|[^a-z0-9])control\d*(?![a-z0-9])/i;
@@ -70,19 +75,19 @@ export function decide(tool: string, intent: Intent | undefined, on: boolean): F
     const kind = environment(target);
     if (kind === "prod") prod = true;
     if (kind === "control") control = true;
-    if (kind !== "safe") allSafe = false;
+    if (kind !== "safe" && !(intent.aiCluster && targets?.length === 1 && target)) allSafe = false;
   }
 
   function finding(level: Finding["level"], why: string): Finding {
     return { level, reason: `${tool}: ${why}${reason ? ` (${reason})` : ""}` };
   }
-  if (prod) {
-    if (risk === "switch") return finding("deny", "switches the active target to production");
-    if (risk === "destructive") return finding("deny", "destructive operation against production");
-    return finding("ask", "changes production");
+  if (prod || control) {
+    const name = prod ? "production" : "the control environment";
+    if (risk === "switch") return finding("deny", `switches the active target to ${name}`);
+    if (risk === "destructive") return finding("deny", `destructive operation against ${name}`);
+    return finding("ask", `changes ${name}`);
   }
   if (risk === "switch") return finding("ask", "changes active infrastructure configuration");
-  if (control) return finding("ask", "changes the control environment");
   if (!targets?.length || active !== undefined) return finding("ask", "uses an implicit or missing target");
   if (!allSafe) return finding("ask", "not all targets are known development or playground environments");
   if (on && risk === "destructive") return finding("ask", "destructive operation or infrastructure state change");

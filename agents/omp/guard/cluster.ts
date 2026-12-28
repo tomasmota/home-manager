@@ -4,6 +4,8 @@ const unknown: Intent = { risk: "ask", reason: "unrecognized cluster operation" 
 const change: Intent = { risk: "change" };
 const routine: Intent = { risk: "change", autoEligible: true };
 const routineFlags = ["-n", "--namespace", "--context", "--cluster", "--request-timeout", "--timeout"];
+const replacementFlags = [...routineFlags, "--kubeconfig", "--dry-run", "--force", "--wait", "-o", "--output"];
+const unresolved = /[$*?{}\[\]]/;
 const resourceName = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 const literalImage = /^(?:[a-z0-9.-]+(?::\d+)?\/)?[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)*(?::[\w][\w.-]{0,127}|@sha256:[a-f0-9]{64})$/;
 const kubeFlags = "-n --namespace --context --cluster --kubeconfig --server --user --token --as --as-group --as-uid --certificate-authority --client-certificate --client-key --cache-dir --tls-server-name --request-timeout -l --selector --field-selector --timeout -v --v";
@@ -32,6 +34,21 @@ function endpoint(url: string): string {
   return kind === "safe" ? "other" : kind;
 }
 
+// The alias is resolved against the default local kubeconfig, not arbitrary
+// files, servers or context-like Helmfile environment names from the command.
+function aiContext(cmd: Command, args: ParsedArgs, helm: boolean, name: string): string | undefined {
+  if (!args.has(helm ? "--kube-context" : "--context") ||
+      args.has(helm ? "--context" : "--kube-context", "--kubeconfig", "--cluster", "--current", "--kuberc",
+        "--server", "-s", "--kube-apiserver", "--proxy-url", "--tls-server-name", "--kube-tls-server-name",
+        "--args", "--helm-args", "--helm-binary")) return;
+  if (cmd.clearEnv || setting(cmd, "HOME") !== cmd.runtime.env.HOME || setting(cmd, "KUBECONFIG") ||
+      cmd.runtime.env.KUBECONFIG || setting(cmd, "KUBERC") || setting(cmd, "KUBERNETES_MASTER")) return;
+  const inherited = helm && setting(cmd, "HELM_KUBECONTEXT");
+  if (inherited && inherited !== name) return;
+  const full = cmd.runtime.aiCluster();
+  if (name === "ai" || name === full) return full;
+}
+
 function withCluster(cmd: Command, args: ParsedArgs, intent: Intent): Intent {
   const helm = cmd.tool === "helm" || cmd.tool === "helmfile";
   const targets = helm ? args.values("--kube-context") : args.values("--context", "--cluster");
@@ -52,6 +69,17 @@ function withCluster(cmd: Command, args: ParsedArgs, intent: Intent): Intent {
   // An inherited or inline default is evidence of production, not an explicit safe destination.
   const implicit = !targets.some(Boolean) || enabled(args, "--current")
     ? helmContext || currentContext(cmd, args.last("--kubeconfig")) : undefined;
+  const ai = targets.findIndex(target => target === "ai" || /^gke_[a-z0-9-]+_[a-z0-9-]+_ai$/.test(target));
+  if (ai !== -1) {
+    const full = targets.length === 1 && !implicit && aiContext(cmd, args, helm, targets[ai]);
+    if (full) {
+      targets[0] = full;
+      return { ...intent, targets, aiCluster: true };
+    }
+    // A dev-looking project in a different GKE context is not verification.
+    if (environment(targets[ai]) === "safe") targets[ai] = "other";
+    return { ...intent, targets, implicit, autoEligible: false };
+  }
   return { ...intent, targets, implicit };
 }
 
@@ -72,7 +100,56 @@ function dryRun(args: ParsedArgs): boolean {
   return /^(?:true|t|1|client|server)$/i.test(args.last("--dry-run") ?? "");
 }
 
-const sensitive = /^(?:ns|namespaces?|no|nodes?|pv|persistentvolumes?|pvc|persistentvolumeclaims?|sc|storageclass(?:es)?|volumeattachments?|volumesnapshot(?:s|contents?|class(?:es)?)?|crds?|customresourcedefinitions?|secrets?|sa|serviceaccounts?|(?:cluster)?role(?:binding)?s?)$/i;
+const ambiguousReplacement: Intent = { risk: "ask", reason: "cannot resolve a single ordinary Kubernetes deletion or replacement" };
+const evictionPath = /^\/api\/v1\/namespaces\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\/pods\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\/eviction$/;
+
+function rawMutation(args: ParsedArgs): Intent {
+  const paths = args.values("--raw");
+  const files = args.values("-f", "--filename");
+  if (args.pos.length === 1 && args.pos[0] === "create" && !args.tail.length &&
+      args.only(...routineFlags, "--raw", "-f", "--filename") && paths.length === 1 && evictionPath.test(paths[0]) &&
+      files.length === 1 && files[0] === "-") {
+    return { risk: "ask", reason: "pod eviction requires verified rollout authorization" };
+  }
+  return { risk: "destructive", reason: "writes directly to the Kubernetes API" };
+}
+
+function replacement(cmd: Command, args: ParsedArgs): Intent {
+  const grace = args.values("--grace-period");
+  if (enabled(args, "--force") || enabled(args, "--now") || grace.some(value => /^[+-]?0(?:[box])?[0_]*$/i.test(value))) {
+    return { risk: "destructive", reason: "forces resource removal or bypasses graceful termination" };
+  }
+  const deleting = args.pos[0] === "delete";
+  if (deleting) {
+    if (args.has("-f", "--filename", "-k", "--kustomize")) {
+      return { risk: "destructive", reason: "deletes an opaque resource set" };
+    }
+    // Only core pods are eligible. An arbitrary kind (even pods.<group>)
+    // may be an operator-managed resource with persistent dependants.
+    const words = args.tail.length ? args.pos.concat(args.tail) : args.pos;
+    const first = words[1] ?? "";
+    const slash = first.indexOf("/");
+    if (words.length > (slash < 0 ? 3 : 2) || first.includes(",") || words[2]?.includes(",")) {
+      return { risk: "destructive", reason: "deletes multiple Kubernetes resources" };
+    }
+    const kind = slash < 0 ? first : first.slice(0, slash);
+    if (!kind || unresolved.test(kind)) return ambiguousReplacement;
+    if (!/^(?:po|pods?)$/.test(kind)) return { risk: "destructive", reason: "deletes a non-pod Kubernetes resource" };
+    const name = slash < 0 ? words[2] : first.slice(slash + 1);
+    if (!name || !resourceName.test(name) || !args.only(...replacementFlags, "--grace-period", "--now",
+        "--all", "-A", "--all-namespaces", "--ignore-not-found", "--interactive", "-i")) return ambiguousReplacement;
+  } else {
+    const files = args.values("-f", "--filename");
+    if (args.pos.length !== 1 || args.tail.length || files.length !== 1 || !/^[\w./-]+\.(?:ya?ml|json)$/i.test(files[0]) ||
+        !args.only(...replacementFlags, "-f", "--filename", "--field-manager", "--save-config", "--validate")) return ambiguousReplacement;
+  }
+  const config = args.last("--kubeconfig") || setting(cmd, "KUBECONFIG") || setting(cmd, "HOME");
+  if ((config && unresolved.test(config)) || cmd.args.some(arg => unresolved.test(arg)) ||
+      args.values("--context", "--cluster").length > 1 ||
+      args.values("-n", "--namespace").length > 1 || args.values("--kubeconfig").length > 1 ||
+      grace.length > 1 || (grace.length && !/^(?:-1|[1-9]\d*)$/.test(grace[0]))) return ambiguousReplacement;
+  return deleting ? { risk: "change", podDelete: true } : change;
+}
 
 function exactFields(value: unknown, ...keys: string[]): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && Object.keys(value).length === keys.length &&
@@ -163,9 +240,10 @@ function routineKubectl(args: ParsedArgs): boolean {
     args.only(...routineFlags, "-o", "--output", "--replicas", "--current-replicas", "--resource-version");
 }
 
-function kubectl(args: ParsedArgs): Intent | undefined {
+function kubectl(cmd: Command, args: ParsedArgs): Intent | undefined {
   const [verb, action] = args.pos;
   if (!verb || /^(?:get|describe|logs|top|explain|api-resources|api-versions|version|cluster-info|diff|events|wait|port-forward|kustomize|completion|options|help)$/.test(verb)) return;
+  if (args.has("--raw")) return rawMutation(args);
   if (verb === "config") {
     if (!action || /^(?:get-contexts|get-clusters|get-users|current-context|view)$/.test(action)) return;
     if (!/^(?:use-context|set|unset|set-context|set-cluster|set-credentials|delete-context|delete-cluster|delete-user|rename-context)$/.test(action)) return unknown;
@@ -194,20 +272,18 @@ function kubectl(args: ParsedArgs): Intent | undefined {
   if ((verb === "label" || verb === "annotate") && affirmative(args, "--list")) return;
   if (dryRun(args) && !/^(?:exec|cp|debug|attach|edit)$/.test(verb)) return;
   if (verb === "drain" || verb === "taint") return { risk: "destructive", reason: "evicts workloads or changes node taints" };
-  if ((verb === "apply" && enabled(args, "--prune")) || (verb === "replace" && enabled(args, "--force"))) {
+  if (verb === "apply" && (enabled(args, "--prune") || enabled(args, "--force"))) {
     return { risk: "destructive", reason: "prunes or forcibly recreates Kubernetes resources" };
   }
-  if (/^(?:delete|rollout|label|annotate|scale|set|patch|edit|cordon|uncordon)$/.test(verb) && selected(args)) {
+  if (/^(?:delete|replace|rollout|label|annotate|scale|set|patch|edit|cordon|uncordon)$/.test(verb) && selected(args)) {
     return { risk: "destructive", reason: "changes a selection of Kubernetes resources" };
   }
-  if (verb === "delete" || verb === "rollout" || verb === "scale") {
+  if (verb === "delete" || verb === "replace") return replacement(cmd, args);
+  if (verb === "rollout" || verb === "scale") {
     // Here `--` precedes literal resource operands, unlike the remote payload of exec/run.
     const resources = args.pos.slice(verb === "rollout" ? 2 : 1).concat(args.tail);
     const first = resources[0] ?? "";
     const kind = first.split(/[./]/, 1)[0];
-    if (verb === "delete" && (sensitive.test(kind) || args.has("-f", "--filename", "-k", "--kustomize", "--raw"))) {
-      return { risk: "destructive", reason: "deletes sensitive resources or an opaque resource set" };
-    }
     const single = first.includes("/") ? 1 : 2;
     if (first.includes(",") || resources.length > single || (verb === "rollout" && resources.length < single)) {
       return { risk: "destructive", reason: "changes multiple Kubernetes resources" };
@@ -306,7 +382,7 @@ export function cluster(cmd: Command): Intent | undefined {
     case "k":
     case "kubectl":
       args = parseArgs(cmd.args, kubectlFlags);
-      intent = kubectl(args);
+      intent = kubectl(cmd, args);
       break;
     case "helm":
     case "helmfile":

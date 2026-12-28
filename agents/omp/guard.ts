@@ -1,8 +1,9 @@
-// Static checks for infrastructure commands, not a sandbox. Never run inspected code.
+// Classify infrastructure commands statically. Rollout gates use fixed reads,
+// never the submitted script. This is not a sandbox.
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { approveOnce } from "./guard/approval.ts";
+import { requestApproval } from "./guard/approval.ts";
 import { cloud } from "./guard/cloud.ts";
 import { cluster } from "./guard/cluster.ts";
 import { bq } from "./guard/data.ts";
@@ -10,9 +11,10 @@ import { inspectEval } from "./guard/eval.ts";
 import { cloudHttp } from "./guard/http.ts";
 import { iac } from "./guard/iac.ts";
 import {
-  decide, environment, strongest, type Command, type Env, type Finding, type ReviewScope, type Runtime, type RuntimeContext,
+  decide, environment, strongest, type Command, type Env, type Finding, type Intent, type ReviewScope, type Runtime, type RuntimeContext,
 } from "./guard/policy.ts";
 import { review, type ReviewInput } from "./guard/review.ts";
+import { observations, Rollout, type Observations } from "./guard/rollout.ts";
 import { runtimeFor } from "./guard/runtime.ts";
 import { walkShell } from "./guard/shell.ts";
 import { interpreter } from "./guard/wrappers.ts";
@@ -23,7 +25,8 @@ function scriptRuntime(cmd: Command): Runtime {
   if (!cmd.clearEnv && !cmd.unsetVars?.length && !Object.keys(cmd.env).length) return cmd.runtime;
   const env: Env = cmd.clearEnv ? {} : { ...cmd.runtime.env };
   for (const key of cmd.unsetVars ?? []) delete env[key];
-  return { ...cmd.runtime, env: Object.assign(env, cmd.env) };
+  const alternate = cmd.clearEnv || cmd.env.KUBECONFIG !== undefined || cmd.env.HOME !== undefined || cmd.unsetVars?.includes("KUBECONFIG");
+  return { ...cmd.runtime, env: Object.assign(env, cmd.env), aiCluster: alternate ? () => undefined : cmd.runtime.aiCluster };
 }
 
 // Only the inline patch value vetted by the cluster classifier may contain
@@ -40,6 +43,7 @@ function concreteArgs({ tool, args }: Command): boolean {
 }
 
 function inspect(source: string, cwd: string, on: boolean, runtime: Runtime, cell: boolean, scope?: ReviewScope): Finding | undefined {
+  let firstPod: Intent | undefined;
   // An eval cell may launch a shell which launches another interpreter. Bound
   // that crossing independently of nesting within either language's parser.
   function script(code: string, dir: string, rt: Runtime, depth: number): Finding | undefined {
@@ -51,17 +55,36 @@ function inspect(source: string, cwd: string, on: boolean, runtime: Runtime, cel
   }
 
   function shell(command: string | string[], dir: string, rt: Runtime, depth: number): Finding | undefined {
-    return walkShell(command, dir, rt, cmd => {
+    return walkShell(command, dir, rt, (cmd, direct) => {
       const code = interpreter(cmd.tool, cmd.args, cmd.stdin)?.code;
       if (code !== undefined) return script(code, cmd.cwd, scriptRuntime(cmd), depth + 1);
       const intent = cluster(cmd) ?? cloud(cmd) ?? cloudHttp(cmd) ?? bq(cmd) ?? iac(cmd);
       // Even a dev deletion that needs no prompt alone vetoes a mixed call.
       // An unclassified curl can write outside the cloud API rules.
       if (scope && scope.eligible !== false && (intent || cmd.tool === "curl")) {
-        scope.eligible = intent?.autoEligible === true &&
-          (intent.risk === "change" || (cmd.tool === "gcloud" && intent.risk === "ask")) &&
-          intent.implicit === undefined && !!intent.targets?.length &&
-          intent.targets.every(target => /^[\w.-]+$/.test(target) && environment(target) !== "other") && concreteArgs(cmd);
+        // Some single-resource deletions are classified as "change". Only
+        // positively recognized non-destructive work may default to approval.
+        if (!intent?.autoEligible || !(intent.risk === "change" || (cmd.tool === "gcloud" && intent.risk === "ask"))) {
+          scope.eligible = false;
+        } else if (scope.eligible !== "prompt") {
+          const knownTarget = intent.implicit === undefined && !!intent.targets?.length &&
+            intent.targets.every(target => /^[\w.-]+$/.test(target) && environment(target) !== "other");
+          scope.eligible = knownTarget && concreteArgs(cmd) ? "auto" : "prompt";
+        }
+      }
+      if (intent?.podDelete) {
+        // Count across shell statements, loops, nested interpreters and eval
+        // calls. A later dev target cannot mask an earlier protected pod.
+        if (firstPod || ((cell || depth) && /\b(?:for|while|map|forEach)\b/.test(source))) {
+          const bulk = { risk: "destructive", reason: "multiple pod deletions" } as const;
+          return strongest(firstPod && decide(cmd.tool, { ...firstPod, ...bulk }, on), decide(cmd.tool, { ...intent, ...bulk }, on));
+        }
+        firstPod = intent;
+      }
+      if (intent?.upgrade) {
+        if (cell || depth || !direct) return { level: "ask", reason: "submit each GKE upgrade as a separate literal command" };
+        const target = environment(intent.upgrade.project);
+        if (scope && (target === "prod" || target === "control")) scope.upgrade = intent.upgrade;
       }
       return decide(cmd.tool, intent, on);
     }, scope);
@@ -79,7 +102,7 @@ export function checkEval(code: string, cwd: string, on: boolean, runtimeInput?:
 }
 
 const ENTRY_TYPE = "dev.tomasmota.guard";
-type Branch = { on: boolean; file?: string };
+type Branch = { on: boolean; file?: string; rollout?: Rollout };
 
 // Omp rebinds this factory for each child. A child transcript lives below
 // <parent-without-.jsonl>/; advisors use the parent's own session manager.
@@ -110,7 +133,7 @@ export default function guard(pi: ExtensionAPI): void {
   installGuard(pi, review);
 }
 
-export function installGuard(pi: ExtensionAPI, reviewer: typeof review): void {
+export function installGuard(pi: ExtensionAPI, reviewer: typeof review, io: Observations = observations): void {
   let branch: Branch = { on: true };
 
   const detach = () => {
@@ -139,6 +162,9 @@ export function installGuard(pi: ExtensionAPI, reviewer: typeof review): void {
   pi.on("session_tree", (_event, ctx) => restore(ctx));
   pi.on("session_clear", (_event, ctx) => restore(ctx));
   pi.on("session_shutdown", detach);
+  pi.on("input", event => { if (event.source === "interactive") branch.rollout = undefined; });
+  pi.on("before_agent_start", event => { if (event.reason === "prompt") branch.rollout = undefined; });
+  pi.on("agent_end", event => { if (!event.willContinue) branch.rollout = undefined; });
 
   pi.registerCommand("guard", {
     description: "Infrastructure guard for this session: /guard [on|off]",
@@ -156,6 +182,7 @@ export function installGuard(pi: ExtensionAPI, reviewer: typeof review): void {
         ctx.ui.notify("Usage: /guard [on|off]", "error");
         return;
       }
+      if (choice) branch.rollout = undefined;
       if (choice && (choice === "on") !== branch.on) {
         const on = choice === "on";
         pi.appendEntry(ENTRY_TYPE, { on });
@@ -206,10 +233,27 @@ export function installGuard(pi: ExtensionAPI, reviewer: typeof review): void {
         reason: finding.reason,
       };
       if (typeof intent === "string") request.intent = intent;
+      if (scope.upgrade && cwd === ctx.cwd) {
+        const rollout = current.rollout ??= new Rollout(io);
+        const reason = await rollout.upgrade(scope.upgrade, async offer => {
+          const advice = await reviewer(ctx, request);
+          return active() && current.rollout === rollout && requestApproval(ctx.ui, request, advice, false, offer);
+        });
+        if (reason) return block(`not approved: ${reason}.`);
+        if (!active() || current.rollout !== rollout) return block("not approved: rollout scope changed.");
+        return;
+      }
+      if (!cell && cwd === ctx.cwd && current.rollout) {
+        const rollout = current.rollout;
+        if (await rollout.permitsEviction(source)) {
+          if (!active() || current.rollout !== rollout) return block("not approved: rollout scope changed.");
+          return;
+        }
+      }
       const advice = await reviewer(ctx, request);
       if (!active()) return block("not approved: the session or UI changed during review.");
-      if (scope.eligible === true && advice?.verdict === "routine") return;
-      if (!await approveOnce(ctx.ui, request, advice) || !active()) {
+      if (scope.eligible === "auto" && advice?.verdict === "routine") return;
+      if (await requestApproval(ctx.ui, request, advice, scope.eligible === "prompt") !== true || !active()) {
         return block("not approved: this call needs an explicit one-time decision.");
       }
     } catch {

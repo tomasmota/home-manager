@@ -56,6 +56,11 @@ const cases = [
   [`${names} | xargs -n1 kubectl --context prod describe`, "allow"],
   [`${names} | xargs -n1 kubectl --context prod delete --dry-run=client`, "allow"],
   [`${names} | xargs -I{} echo kubectl --context prod delete pod {}`, "allow"],
+  ["for pod in a b; do kubectl --context prod delete pod \"$pod\"; done", "deny"],
+  ["kubectl --context prod delete pod a && k --context dev delete pod b", "deny"],
+  ["kubectl --context dev delete pod a; kubectl --context control delete pod b", "deny"],
+  ["while read pod; do kubectl --context prod delete pod \"$pod\"; done", "deny"],
+  ["for pod in a b; do k --context playground delete po/$pod; done", "ask", "allow"],
 
   // Check all branches and pipeline stages, even after a prompt-worthy command.
   [`${restart}; ${remove}`, "deny"],

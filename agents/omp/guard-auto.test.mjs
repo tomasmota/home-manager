@@ -5,6 +5,7 @@ import { installGuard } from "./guard.ts";
 function host({ reviewAvailable = true } = {}) {
   let toolCall;
   const events = [];
+  const prompts = [];
   installGuard({
     on(name, handler) { if (name === "tool_call") toolCall = handler; },
     registerCommand() {},
@@ -16,13 +17,17 @@ function host({ reviewAvailable = true } = {}) {
   const ctx = {
     cwd: "/work/infra/live/dev", agent: { kind: "main" }, hasUI: true,
     sessionManager: { getSessionFile: () => "/sessions/example.jsonl" },
-    ui: { formDialog: async () => { events.push("prompt"); return { data: { decision: "reject" } }; } },
+    ui: { formDialog: async html => {
+      events.push("prompt");
+      prompts.push(html);
+      return { data: { decision: "reject" } };
+    } },
   };
   function call(source, toolName = "bash") {
     const input = toolName === "bash" ? { command: source } : { code: source, language: "js" };
     return toolCall({ toolName, input }, ctx);
   }
-  return { call, events };
+  return { call, events, prompts };
 }
 
 async function requiresApproval(source, toolName) {
@@ -65,6 +70,20 @@ test("routine named production changes and lookups proceed after review without 
   }
 });
 
+test("routine changes with an unknown target prefer approval unless another operation vetoes it", async () => {
+  const staging = "kubectl --context staging rollout restart deployment/web";
+  const deletion = "kubectl --context dev delete pod preview";
+  for (const [source, expected] of [
+    [staging, "approve"], [`${staging}; ${start}`, "approve"], [`${start}; ${staging}`, "approve"],
+    [deleteVm, "reject"], [`${staging}; ${deletion}`, "reject"], [`${deletion}; ${staging}`, "reject"],
+    ["terraform destroy", "reject"], [`./helper && ${staging}`, "reject"],
+  ]) {
+    const { call, prompts } = host();
+    assert.equal((await call(source))?.block, true, source);
+    assert.deepEqual(prompts.map(html => html.match(/value="(\w+)" checked/)?.[1]), [expected], source);
+  }
+});
+
 test("deployment edits outside the reviewed image or replica scope require approval", async () => {
   for (const source of [
     `${jsonPatch} -p '[{"op":"remove","path":"${imagePath}"}]'`,
@@ -90,12 +109,24 @@ test("a routine review cannot authorize even a single deletion or scaling to zer
     "kubectl --context example-prod delete pod worker",
     "bash -c 'kubectl --context example-control delete pod worker'",
     "kubectl --context example-prod scale deployment/worker --replicas=0",
-    "helm --kube-context example-control uninstall worker",
     "env -i TF_WORKSPACE=dev tofu state rm example_resource.worker",
     "env -i TF_WORKSPACE=dev terraform destroy",
     query(truncate),
     `curl -X DELETE ${instance}`,
   ]) await requiresApproval(source);
+});
+
+test("destruction in control never reaches a reviewer or a prompt", async () => {
+  for (const command of [
+    "helm --kube-context example-control uninstall worker",
+    "kubectl --context control delete namespace preview",
+    "kubectl --context control delete pod worker --force --grace-period=0",
+    "kubectl --context control delete pod a; kubectl --context dev delete pod b",
+  ]) {
+    const { call, events } = host();
+    assert.equal((await call(command))?.block, true, command);
+    assert.deepEqual(events, [], command);
+  }
 });
 
 test("a production write cannot hide a destructive dev statement or transfer in either order", async () => {

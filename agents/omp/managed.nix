@@ -9,6 +9,8 @@
     cp ${./guard.ts} "$out/guard.ts"
     cp ${./guard}/*.ts "$out/guard/"
     ln -s ${pkgs.shfmt}/bin/shfmt "$out/shfmt"
+    ln -s ${pkgs.kubectl}/bin/kubectl "$out/kubectl"
+    ln -s ${pkgs.google-cloud-sdk.withExtraComponents [pkgs.google-cloud-sdk.components.gke-gcloud-auth-plugin]}/bin/gcloud "$out/gcloud"
   '';
   asidePackage = pkgs.runCommand "omp-aside" {} ''
     mkdir -p "$out/aside"

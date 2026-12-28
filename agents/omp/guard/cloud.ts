@@ -10,6 +10,28 @@ const GCLOUD_VALUES =
   "--custom-contexts --custom-contexts-file --remove-custom-contexts --update-custom-contexts --custom-metadata --remove-custom-metadata --update-custom-metadata " +
   "--if-generation-match --if-metageneration-match --retain-until --retention-mode";
 
+const locations = ["--location", "--region", "--zone", "-z"];
+const iamCheckValues = ["--permission", "--principal-email", "--destination-ip", "--destination-port",
+  "--request-time", "--resource-name", "--resource-service", "--resource-type"];
+const gkeValues = ["--cluster-version", "--node-pool", "--num-nodes", "--min-nodes", "--max-nodes",
+  "--total-min-nodes", "--total-max-nodes", "--max-surge-upgrade", "--max-unavailable-upgrade", "--machine-type",
+  "--node-locations", "--release-channel", "--maintenance-window", "--update-labels", "--remove-labels",
+  "--node-labels", "--node-taints", "--logging", "--monitoring"];
+
+const napConfig = "--autoprovisioning-config-file";
+const gkeArguments = [...gkeValues, napConfig];
+
+// A command-specific option can consume a word only on its own command path.
+function gcloudOptions(args: string[]): ParsedArgs {
+  const opts = parseArgs(args, GCLOUD_VALUES);
+  const index = /^(alpha|beta|preview)$/.test(opts.pos[0]) ? 1 : 0;
+  const service = opts.pos[index];
+  const resource = opts.pos[index + 1];
+  const extra = service === "container" && (resource === "clusters" || resource === "node-pools") ? gkeArguments :
+    service === "policy-troubleshoot" && resource === "iam" ? iamCheckValues : undefined;
+  return extra && args.some(arg => extra.includes(arg)) ? parseArgs(args, `${GCLOUD_VALUES} ${extra.join(" ")}`) : opts;
+}
+
 // gsutil global flags have different meanings after the command, e.g. -d (debug vs. prune).
 function gsutilOptions(args: string[]): ParsedArgs {
   let i = 0;
@@ -71,6 +93,124 @@ const CHANGES = new Set(`create delete update set unset patch deploy resize enab
   rm rb mb cp mv rsync ch rewrite compose setmeta lock release`.split(/\s+/));
 
 const routineFlags = ["--project", "--configuration", "--format", "--verbosity", "--quiet", "-q", "--async"];
+
+// parseArgs intentionally accepts repeated options and treats a trailing flag
+// without its value as "true". Neither is safe for an exact command match.
+function directFlags(cmd: Command, opts: ParsedArgs, values: string[], switches: string[], ...validated: string[]): boolean {
+  if (!opts.only(...values, ...switches, ...validated) || values.includes(cmd.args.at(-1)!) ||
+      opts.values(...values).some(value => !value || /^[-@]/.test(value)) ||
+      opts.values(...locations).length > 1 || opts.values("-q", "--quiet").length > 1) return false;
+  const seen = new Set<string>();
+  for (const arg of cmd.args) {
+    if (!arg.startsWith("-")) continue;
+    const eq = arg.indexOf("=");
+    const name = eq === -1 ? arg : arg.slice(0, eq);
+    if (name === "--" || seen.has(name) || (eq !== -1 && switches.includes(name))) return false;
+    seen.add(name);
+  }
+  return true;
+}
+
+const readValues = ["--project", "--configuration", "--format", "--verbosity", "--account", "--access-token-file",
+  "--billing-project", "--impersonate-service-account", "--flatten", "--trace-token"];
+const readSwitches = ["--quiet", "-q", "--log-http", "--user-output-enabled", "--no-user-output-enabled"];
+
+function cloudRead(cmd: Command, opts: ParsedArgs): Intent | undefined {
+  const [, resource, arg, operation] = opts.pos;
+  const iam = resource === "iam";
+  const config = resource === "get-server-config";
+  const values = iam ? iamCheckValues : config ? [...locations, "--filter", "--limit", "--sort-by"] : locations;
+  const operand = iam ? arg : operation;
+  if (opts.pos.length === (iam ? 3 : config ? 2 : 4) && (config || (operand && !/^[-@]/.test(operand))) &&
+      (!iam || (opts.has("--permission") && opts.has("--principal-email"))) &&
+      directFlags(cmd, opts, [...readValues, ...values], readSwitches)) return;
+  return { risk: "ask", reason: "ambiguous cloud lookup" };
+}
+
+const gkeName = /^[a-z](?:[a-z0-9-]*[a-z0-9])?$/;
+const gkeTargetValues = ["--project", ...locations, "--format", "--verbosity"];
+const gkeSwitches = ["--quiet", "-q", "--async"];
+
+function gkeLocation(opts: ParsedArgs): string | undefined {
+  const value = opts.last(...locations);
+  if (!value || !/^[a-z]+-[a-z]+\d+(?:-[a-z])?$/.test(value)) return;
+  const zonal = /-[a-z]$/.test(value);
+  if (zonal ? opts.has("--region") : opts.has("--zone", "-z")) return;
+  return value;
+}
+
+function gkeOverride(cmd: Command): boolean {
+  return !!cmd.clearEnv || Object.keys(cmd.env).some(key => /^(?:CLOUDSDK_|HOME$|GOOGLE_CLOUD_PROJECT$|GCLOUD_PROJECT$)/.test(key)) ||
+    (!!cmd.runtime.env.CLOUDSDK_API_ENDPOINT_OVERRIDES_CONTAINER && !cmd.unsetVars?.includes("CLOUDSDK_API_ENDPOINT_OVERRIDES_CONTAINER"));
+}
+
+function protectedName(name: string): boolean {
+  const kind = environment(name);
+  return kind === "prod" || kind === "control";
+}
+
+function markAi(cmd: Command, intent: Intent, project: string | undefined, location: string | undefined, cluster: string) {
+  if (cluster === "ai" && project && location && intent.targets?.length === 1 && intent.targets[0] === project && !protectedName(project) &&
+      cmd.runtime.aiCluster() === `gke_${project}_${location}_ai`) intent.aiCluster = true;
+}
+
+function clusterUpgrade(cmd: Command, opts: ParsedArgs): Intent {
+  const project = opts.last("--project");
+  const cluster = opts.pos[3];
+  const location = gkeLocation(opts);
+  const version = opts.last("--cluster-version");
+  const pool = opts.last("--node-pool");
+  const format = opts.last("--format");
+  if (opts.pos.length !== 4 || !gkeName.test(cluster) || !project || !gkeName.test(project) || !location ||
+      !version || !/^\d+\.\d+\.\d+-gke\.\d+$/.test(version) ||
+      opts.has("--master") === (pool !== undefined) || (pool !== undefined && !gkeName.test(pool)) ||
+      (protectedName(cluster) && environment(cluster) !== environment(project)) ||
+      (pool && protectedName(pool) && environment(pool) !== environment(project)) ||
+      (format !== undefined && !/^(?:json|yaml|value|table|csv)(?:\([\w., ]+\))?$/.test(format)) ||
+      (opts.has("--verbosity") && !/^(?:none|error|warning|info|debug|critical)$/.test(opts.last("--verbosity")!)) ||
+      gkeOverride(cmd) || !directFlags(cmd, opts, [...gkeTargetValues, "--cluster-version", "--node-pool"], [...gkeSwitches, "--master"])) {
+    return { risk: "ask", reason: "ambiguous or unsupported GKE upgrade" };
+  }
+  const upgrade: NonNullable<Intent["upgrade"]> = { project, location, cluster, version };
+  if (pool) upgrade.pool = pool;
+  const intent: Intent = { risk: "change", targets: [project], upgrade };
+  markAi(cmd, intent, project, location, cluster);
+  return intent;
+}
+
+const gkeChangeValues = [...gkeTargetValues, ...gkeValues, "--configuration", "--cluster", "--labels"];
+const gkeChangeSwitches = [...gkeSwitches, "--enable-autoscaling", "--no-enable-autoscaling", "--enable-autorepair",
+  "--no-enable-autorepair", "--enable-autoupgrade", "--no-enable-autoupgrade", "--enable-managed-prometheus",
+  "--enable-network-policy", "--enable-shielded-nodes", "--enable-cost-allocation", "--enable-ip-alias",
+  "--enable-surge-upgrade", "--internal-ip", "--dns-endpoint"];
+
+// A default project alone cannot discount a protected cluster name, a second
+// project, or a resource URI. Keep visible denials even when the shape is unclear.
+function narrowGke(cmd: Command, opts: ParsedArgs, intent: Intent, verb: string, operands: string[]) {
+  const pools = opts.pos[1] === "node-pools";
+  const cluster = pools ? opts.last("--cluster") : operands[0];
+  const project = opts.last("--project");
+  const location = gkeLocation(opts);
+  // Only the inline permission check is understood. A general NAP config can
+  // also select identities, networks and resource limits outside this request.
+  const permissionCheck = !pools && verb === "update" && opts.last(napConfig) === "-" &&
+    /^\s*\{\s*"autoprovisioningRestrictionConfig"\s*:\s*\{\s*"serviceAccountPermissionCheck"\s*:\s*"ENABLED"\s*\}\s*\}\s*$/.test(cmd.stdin ?? "");
+  const names = opts.values("--cluster", "--project", "--node-pool");
+  names.push(...operands);
+  for (const name of names) {
+    if (protectedName(name) && !intent.targets?.includes(name)) (intent.targets ??= []).push(name);
+  }
+  if (opts.pos[2] !== verb || operands.length !== 1 || !gkeName.test(operands[0]) || !cluster || !gkeName.test(cluster) ||
+      opts.has(pools ? "--node-pool" : "--cluster") || (opts.has(...locations) && !location) ||
+      (verb !== "create" && opts.has("--cluster-version")) ||
+      (project !== undefined && (!gkeName.test(project) || opts.has("--configuration"))) ||
+      (opts.has("--node-pool") && !gkeName.test(opts.last("--node-pool")!)) ||
+      gkeOverride(cmd) || !directFlags(cmd, opts, gkeChangeValues, gkeChangeSwitches, ...permissionCheck ? [napConfig] : [])) {
+    (intent.targets ??= []).push("");
+  } else if (/^(?:update|resize|add-labels|remove-labels|delete)$/.test(verb) || (pools && verb === "create")) {
+    markAi(cmd, intent, project, location, cluster);
+  }
+}
 
 // Require an exact service/resource/action and constrain options as well as the
 // verb: even an instance create can run scripts or attach an existing disk.
@@ -201,7 +341,7 @@ function storage(cmd: Command, opts: ParsedArgs, verb: string, operands: string[
   }
   if (transfer) {
     // A move deletes the source, but only writes the destination.
-    if (targets.length && (targets.some(name => environment(name) === "prod") || destination === undefined || environment(destination) === "safe")) {
+    if (targets.length && (targets.some(protectedName) || destination === undefined || environment(destination) === "safe")) {
       return { risk: "destructive", targets, reason: "move removes source objects" };
     }
     if (destination === undefined) return;
@@ -224,7 +364,7 @@ function storage(cmd: Command, opts: ParsedArgs, verb: string, operands: string[
 export function cloud(cmd: Command): Intent | undefined {
   const gsutil = cmd.tool === "gsutil";
   if (!gsutil && cmd.tool !== "gcloud") return;
-  const opts = gsutil ? gsutilOptions(cmd.args) : parseArgs(cmd.args, GCLOUD_VALUES);
+  const opts = gsutil ? gsutilOptions(cmd.args) : gcloudOptions(cmd.args);
   const words = opts.pos;
   if (!gsutil && words[0] === "compute") {
     const lookup = computeLookup(opts);
@@ -234,6 +374,11 @@ export function cloud(cmd: Command): Intent | undefined {
   const [service, sub] = words;
   if (opts.has("--help") || (!gsutil && opts.has("-h")) || /^(help|version|info|topic)$/.test(service)) return;
   if (!service && opts.has("--version", "-v")) return;
+  if (!gsutil && service === "container") {
+    if (sub === "get-server-config" || (sub === "operations" && words[2] === "wait")) return cloudRead(cmd, opts);
+    if (sub === "clusters" && words[2] === "upgrade") return clusterUpgrade(cmd, opts);
+  }
+  if (!gsutil && service === "policy-troubleshoot" && sub === "iam") return cloudRead(cmd, opts);
   const groups = gsutil ? GSUTIL_GROUPS : GROUPS;
   let index = gsutil ? 0 : 1;
   while (groups.has(words[index])) index++;
@@ -279,6 +424,7 @@ export function cloud(cmd: Command): Intent | undefined {
       if (!destructive && routineCloud(opts)) intent.autoEligible = true;
       if (verb.includes("iam-policy")) intent.reason = "changes an IAM policy";
     }
+    if (service === "container" && (sub === "clusters" || sub === "node-pools")) narrowGke(cmd, opts, intent, verb, operands);
   }
   // A flags file can supply additional targets. Preserve any visible production denial.
   if (opts.has("--flags-file")) {

@@ -28,19 +28,27 @@ function preview(source: string, lines: number): string | undefined {
   if (text.length <= 160 && !/[^\n]{101}/.test(text)) return text;
 }
 
-function card(title: string, details: string[], script: string | undefined, canApprove: boolean): string {
+export type Approval = boolean | "rollout" | "eviction";
+
+function card(title: string, details: string[], script: string | undefined, canApprove: boolean, preferApproval: boolean, rollout?: string): string {
   return `<form>
     <h2>${title}</h2>
     ${canApprove ? "" : "<p>View the full script before approving.</p>"}
     ${details.map(text => `<p>${escapeHtml(text)}</p>`).join("\n")}
     ${script === undefined ? "" : `<pre>${escapeHtml(script)}</pre>`}
-    <label><input type="radio" name="decision" value="reject" checked> Reject</label>
-    ${canApprove ? '<label><input type="radio" name="decision" value="approve"> Approve once</label>' : ""}
+    <label><input type="radio" name="decision" value="reject"${preferApproval ? "" : " checked"}> Reject</label>
+    ${canApprove ? `<label><input type="radio" name="decision" value="approve"${preferApproval ? " checked" : ""}> Approve once</label>` : ""}
+    ${canApprove && rollout ? `<p>${escapeHtml(rollout)}</p>
+    <label><input type="radio" name="decision" value="rollout"> Approve rollout only</label>
+    <label><input type="radio" name="decision" value="eviction"> Approve rollout and one verified Deployment pod eviction on a draining node</label>` : ""}
     ${script === undefined ? '<label><input type="radio" name="decision" value="inspect"> View full script</label>' : ""}
   </form>`;
 }
 
-export async function approveOnce(ui: ExtensionContext["ui"], input: ReviewInput, review: Review | undefined): Promise<boolean> {
+export async function requestApproval(
+  ui: ExtensionContext["ui"], input: ReviewInput, review: Review | undefined, nonDestructive = false, rollout?: string,
+): Promise<Approval> {
+  const preferApproval = !rollout && nonDestructive && review?.verdict === "routine";
   // The host can reset its countdown on input, submit the current values on
   // timeout, or ignore the timeout. Bound both dialogs by one wall deadline.
   const deadline = Date.now() + APPROVAL_TIMEOUT;
@@ -67,17 +75,19 @@ export async function approveOnce(ui: ExtensionContext["ui"], input: ReviewInput
       if (options.signal.aborted || options.timeout <= 0) return false;
       let decision: unknown;
       if (form) {
-        const result = await Promise.race([expired.promise, form(card(headline, text, script, canApprove), options)]);
+        const result = await Promise.race([expired.promise, form(card(headline, text, script, canApprove, preferApproval, rollout), options)]);
         if (!result || (result.timedOut !== undefined && result.timedOut !== false)) return false;
         decision = result.data?.decision;
       } else {
         const question = canApprove ? "Approve once?" : "View full script before deciding?";
         const message = text.join("\n") + (script === undefined ? "" : `\n\n${script}`);
-        const yes = await Promise.race([expired.promise, ui.confirm(`${headline} — ${question}`, message, { ...options, initialIndex: 1 })]);
+        const initialIndex = canApprove && preferApproval ? 0 : 1;
+        const yes = await Promise.race([expired.promise, ui.confirm(`${headline} — ${question}`, message, { ...options, initialIndex })]);
         if (yes !== true) return false;
         decision = canApprove ? "approve" : "inspect";
       }
       if (options.signal.aborted || Date.now() >= deadline) return false;
+      if (canApprove && rollout && (decision === "rollout" || decision === "eviction")) return decision;
       if (decision !== "inspect" || script !== undefined) return canApprove && decision === "approve";
       script = visible(input.source, true);
     }

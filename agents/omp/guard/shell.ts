@@ -151,7 +151,7 @@ export function walkShell(
   source: string | string[],
   cwd: string,
   runtime: Runtime,
-  visit: (cmd: Command) => Finding | undefined,
+  visit: (cmd: Command, direct: boolean) => Finding | undefined,
   scope?: ReviewScope,
 ): Finding | undefined {
   if (!source.length || (typeof source === "string" && !source.trim())) return;
@@ -159,6 +159,7 @@ export function walkShell(
   let steps = 4096, depth = 0, remaining = 4 * maxLength;
   const limit = Symbol();
   const parsed = new Map<string, Stmt[]>();
+  let directCall: Node | undefined;
 
   // Bound aggregate expansion too: small functions can repeatedly double "$@".
   function charge(value: string) {
@@ -184,6 +185,7 @@ export function walkShell(
       }
       parsed.set(input, body);
     }
+    if (depth === 0 && body.length === 1 && !body[0].Redirs?.length) directCall = body[0].Cmd;
     list(body, s, stdin);
   }
 
@@ -305,7 +307,7 @@ export function walkShell(
     Object.assign(s, call, { params: s.params, locals: s.locals });
   }
 
-  function run(argv: string[], s: Scope, stdin?: string): string | undefined {
+  function run(argv: string[], s: Scope, stdin?: string, direct = false): string | undefined {
     const { cmd, wrapped, external, split, batch } = unwrap(argv, {
       cwd: s.cwd, runtime: s.runtime, env: s.env, unsetVars: s.unsetVars, clearEnv: s.clearEnv, stdin,
     });
@@ -333,7 +335,7 @@ export function walkShell(
       }
     }
     if (repeated && (tool === "kubectl" || tool === "k") && args.includes("delete")) args.push(dynamic, dynamic, dynamic);
-    finding = strongest(finding, visit(cmd));
+    finding = strongest(finding, visit(cmd, direct && !wrapped && argv[0] === tool));
     if (finding?.level === "deny") return;
     if (tool.includes("$")) uncertain("Cannot resolve a possible infrastructure executable", argv.join(" "));
     const nested = split === undefined ? shellScript(cmd) : { mode: "shell", source: split, stdin: cmd.stdin, params: undefined };
@@ -344,7 +346,7 @@ export function walkShell(
       let child = s;
       if (nested.mode === "remote") {
         // A remote shell has neither this working tree nor local active contexts.
-        child = fresh(`/${dynamic}`, { env: {}, kubeContext: () => undefined, gcloudProject: () => undefined });
+        child = fresh(`/${dynamic}`, { env: {}, kubeContext: () => undefined, aiCluster: () => undefined, gcloudProject: () => undefined });
       } else if (nested.mode !== "eval" || external) {
         child = { ...fresh(cmd.cwd, cmd.runtime, nested.params), env: cmd.env, unsetVars: cmd.unsetVars, clearEnv: cmd.clearEnv };
       }
@@ -379,7 +381,10 @@ export function walkShell(
         const argv = words(node.Args, s);
         const call = node.Assigns ? fork(s) : s;
         if (node.Assigns) assignments(node.Assigns, call, "inline");
-        const output = run(argv, call, stdin);
+        const direct = node === directCall && !node.Assigns?.length && node.Args.every(arg =>
+          arg.Parts?.every(part => part.Type === "Lit" || part.Type === "SglQuoted" ||
+            (part.Type === "DblQuoted" && part.Parts?.every(p => p.Type === "Lit"))));
+        const output = run(argv, call, stdin, direct);
         if (call !== s) {
           s.cwd = call.cwd;
           s.previous = call.previous;
@@ -436,6 +441,7 @@ export function walkShell(
       case "WhileClause": {
         list(node.Cond, s, stdin);
         const body = fork(s);
+        body.batch = true;
         list(node.Do, body, stdin);
         merge(s, body);
         return;

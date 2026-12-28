@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { approveOnce } from "./guard/approval.ts";
+import { requestApproval } from "./guard/approval.ts";
 
 const input = {
   tool: "bash", language: "Bash", where: "/work/demo", reason: "control cluster mutation",
@@ -34,10 +34,10 @@ function confirmations(...answers) {
   };
 }
 
-test("the guard rule and source stay visible; advice never selects an answer", async () => {
+test("only Looks good preselects approval for non-destructive work; explicit rejection wins", async () => {
   for (const [verdict, label] of [["routine", "Looks good"], ["check", "Worth checking"], ["mismatch", "Scope mismatch"]]) {
     const ui = forms(reject);
-    assert.equal(await approveOnce(ui, input, { ...review, verdict }), false);
+    assert.equal(await requestApproval(ui, input, { ...review, verdict }, true), false);
     const [{ html }] = ui.prompts;
     assert.match(html, new RegExp(`^\\s*<form>\\s*<h2>Guard · ${label}</h2>`));
     assert.ok(html.includes(`<p>${review.summary}</p>`));
@@ -45,11 +45,10 @@ test("the guard rule and source stay visible; advice never selects an answer", a
     assert.ok(html.includes(`<p>Guard rule: ${input.reason}</p>`));
     assert.ok(html.includes(`1 line of Bash · ${input.where}`));
     assert.ok(html.includes(`<pre>${input.source}</pre>`));
-    assert.match(html, /value="reject" checked>/);
-    assert.match(html, /value="approve"> Approve once/);
+    assert.deepEqual(html.match(/value="\w+" checked/g), [verdict === "routine" ? 'value="approve" checked' : 'value="reject" checked']);
     assert.doesNotMatch(html, /value="inspect"/);
   }
-  assert.equal(await approveOnce(forms(approve), input, { ...review, verdict: "mismatch" }), true);
+  assert.equal(await requestApproval(forms(approve), input, { ...review, verdict: "mismatch" }), true);
 });
 
 test("preview limits apply to total length, displayed line width and physical lines independently", async () => {
@@ -61,7 +60,7 @@ test("preview limits apply to total length, displayed line width and physical li
     ["\x1b".repeat(30), 1, false],
   ]) {
     const ui = forms(approve);
-    assert.equal(await approveOnce(ui, { ...input, tool: "eval", language: "Python", source }, review), true);
+    assert.equal(await requestApproval(ui, { ...input, tool: "eval", language: "Python", source }, review), true);
     const [{ html }] = ui.prompts;
     assert.ok(html.includes(`${lines} ${lines === 1 ? "line" : "lines"} of Python`));
     assert.equal(html.includes("<pre>"), shown);
@@ -77,7 +76,7 @@ test("script, location, rule and model text cannot insert controls or terminal e
     source: "// \x1b[2J</pre><input>\nawait sh('a && b')",
   };
   const advice = { ...review, summary: '</p><input value="approve" checked>\nFake', impact: "\x9b\u2067<b>&" };
-  assert.equal(await approveOnce(ui, call, advice), true);
+  assert.equal(await requestApproval(ui, call, advice), true);
   const [{ html }] = ui.prompts;
   assert.ok(html.includes("2 lines of JavaScript · /a&amp;b\\u000d&lt;dir&gt;"));
   assert.ok(html.includes("rule\\u202e&lt;/p&gt;"));
@@ -91,7 +90,7 @@ test("script, location, rule and model text cannot insert controls or terminal e
 test("inspection reveals the complete script with the same details and needs a fresh explicit decision", async () => {
   for (const answer of [reject, inspect, undefined, { ...approve, timedOut: true }, approve]) {
     const ui = forms(inspect, answer);
-    assert.equal(await approveOnce(ui, long, review), answer === approve);
+    assert.equal(await requestApproval(ui, long, review, true), answer === approve);
     assert.equal(ui.prompts.length, 2);
     const [{ html: compact }, { html: full }] = ui.prompts;
     for (const text of [review.summary, review.impact, input.reason, input.where, "3 lines of Bash"]) {
@@ -100,22 +99,24 @@ test("inspection reveals the complete script with the same details and needs a f
     assert.ok(!compact.includes(input.source));
     assert.match(compact, /value="inspect"> View full script/);
     assert.ok(full.includes(`<pre>${input.source}\n# ${"x".repeat(2100)}\n# &lt;/pre&gt;&lt;input&gt; &amp;&amp; tail</pre>`));
-    assert.match(full, /value="reject" checked>/);
+    assert.match(compact, /value="approve" checked>/);
+    assert.match(full, /value="approve" checked>/);
     assert.doesNotMatch(full, /value="inspect"/);
   }
 });
 
 test("without advice, only a prompt showing the source can approve", async () => {
   const short = forms(approve);
-  assert.equal(await approveOnce(short, input, undefined), true);
+  assert.equal(await requestApproval(short, input, undefined, true), true);
+  assert.match(short.prompts[0].html, /value="reject" checked>/);
   assert.ok(short.prompts[0].html.includes(input.source));
   const forged = forms(approve);
-  assert.equal(await approveOnce(forged, long, undefined), false);
+  assert.equal(await requestApproval(forged, long, undefined), false);
   assert.match(forged.prompts[0].html, /<h2>Guard · Review unavailable<\/h2>\s*<p>View the full script before approving\.<\/p>/);
   assert.match(forged.prompts[0].html, /value="inspect"> View full script/);
   assert.doesNotMatch(forged.prompts[0].html, /value="approve"|<pre>/);
   const ui = forms(inspect, approve);
-  assert.equal(await approveOnce(ui, long, undefined), true);
+  assert.equal(await requestApproval(ui, long, undefined), true);
   assert.match(ui.prompts[1].html, /<h2>Guard · Review unavailable<\/h2>/);
   assert.doesNotMatch(ui.prompts[1].html, /before approving/);
   assert.match(ui.prompts[1].html, /value="approve"> Approve once/);
@@ -135,24 +136,30 @@ test("a cancelled, failed or timed-out form cannot fall through to confirmation 
       formDialog: (...args) => { calls++; return formDialog(...args); },
       confirm: async () => { fallback++; return true; },
     };
-    assert.equal(await approveOnce(ui, long, review), false);
+    assert.equal(await requestApproval(ui, long, review, true), false);
     assert.equal(calls, 1);
   }
   assert.equal(fallback, 0);
-  assert.equal(await approveOnce({}, input, review), false);
+  assert.equal(await requestApproval({}, input, review), false);
 });
 
-test("confirmation defaults to No and a first Yes on a hidden script means inspect only", async () => {
+test("confirmation prefers Yes only for a routine non-destructive approval, never for inspection", async () => {
+  const routine = confirmations(true, false);
+  assert.equal(await requestApproval(routine, long, review, true), false);
+  assert.deepEqual(routine.prompts.map(p => p.options.initialIndex), [1, 0]);
+  const destructive = confirmations(false);
+  assert.equal(await requestApproval(destructive, input, review, false), false);
+  assert.equal(destructive.prompts[0].options.initialIndex, 1);
   for (const advice of [{ ...review, verdict: "mismatch" }, undefined]) {
     const headline = advice ? "Guard · Scope mismatch" : "Guard · Review unavailable";
     const short = confirmations(true);
-    assert.equal(await approveOnce(short, input, advice), true);
+    assert.equal(await requestApproval(short, input, advice, true), true);
     assert.equal(short.prompts[0].title, `${headline} — Approve once?`);
     assert.ok(short.prompts[0].message.endsWith(input.source));
     assert.equal(short.prompts[0].options.initialIndex, 1);
     for (const answer of [false, undefined, "yes", true]) {
       const ui = confirmations(true, answer);
-      assert.equal(await approveOnce(ui, long, advice), answer === true);
+      assert.equal(await requestApproval(ui, long, advice), answer === true);
       const [compact, full] = ui.prompts;
       assert.equal(compact.title, `${headline} — View full script before deciding?`);
       assert.equal(full.title, `${headline} — Approve once?`);
@@ -167,10 +174,10 @@ test("confirmation defaults to No and a first Yes on a hidden script means inspe
     }
   }
   const declined = confirmations(false, true);
-  assert.equal(await approveOnce(declined, long, review), false);
+  assert.equal(await requestApproval(declined, long, review), false);
   assert.equal(declined.prompts.length, 1);
   const confirm = async (_title, _message, opts) => { opts.onTimeout(); return true; };
-  assert.equal(await approveOnce({ confirm }, input, review), false);
+  assert.equal(await requestApproval({ confirm }, input, review, true), false);
 });
 
 test("a hung inspection cannot extend the original 120-second deadline", async t => {
@@ -186,7 +193,7 @@ test("a hung inspection cannot extend the original 120-second deadline", async t
       return new Promise(() => {});
     },
   };
-  const pending = approveOnce(ui, long, review);
+  const pending = requestApproval(ui, long, review);
   const options = await shown.promise;
   assert.equal(options.timeout, 85_000);
   t.mock.timers.tick(85_000);

@@ -10,6 +10,8 @@
 # Tool use
 
 - For rollouts and maintenance, preserve the operator's scope, concurrency and safety gates. Let existing scripts handle progress, readiness and bounded retries of transient reads; reconcile uncertain writes before retrying. Report whether the operation is running, blocked (with the next action), only being monitored, or verified complete with exceptions.
+- For manual GKE upgrades, submit each `gcloud container clusters upgrade` as one literal Bash command with explicit project, location, exact version and either `--master` or one `--node-pool`. Keep production/control writes in the main session. Use the guard's approval dialog, not a second `ask` for the same decision.
+- For authorized GKE drain remediation prefer a UID-bound Eviction, not deletion. Use `kubectl --context CONTEXT create --raw=/api/v1/namespaces/NS/pods/POD/eviction -f - <<< '{"apiVersion":"policy/v1","kind":"Eviction","metadata":{"name":"POD","namespace":"NS"},"deleteOptions":{"preconditions":{"uid":"UID"}}}'`. Respect rejection; never fall back to deletion to bypass a disruption budget.
 
 - For interactive terminal tests, use the Tern CLI in task-owned blocks.
 - If LSP warns of omitted references beyond verified self-matches, check likely callers with `lsp definition` and retry `lsp references` before editing; text matches aren't proof, and unresolved gaps preclude claiming full coverage.

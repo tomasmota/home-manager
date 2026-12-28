@@ -21,6 +21,7 @@ function fixture(runtime) {
   return {
     env: {},
     kubeContext: path => path === undefined ? active : contexts.get(path),
+    aiCluster: () => runtime === "ai" ? "gke_example-lab_us-central1_ai" : undefined,
     gcloudProject: name => name === undefined ? active : projects.get(name),
   };
 }
