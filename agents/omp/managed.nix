@@ -15,7 +15,8 @@
   asidePackage = pkgs.runCommand "omp-aside" {} ''
     mkdir -p "$out/aside"
     cp ${./aside.ts} "$out/aside.ts"
-    cp ${./aside}/*.{ts,css} "$out/aside/"
+    cp ${./aside}/*.{ts,css} ${./aside}/reader.py "$out/aside/"
+    ln -s ${lib.getExe pkgs.uv} "$out/aside/uv"
   '';
   workReader = ../../darwin/tern/tern-ui/work_data.py;
   workPackage = pkgs.runCommand "omp-work-links" {} ''
@@ -57,6 +58,7 @@ in {
     // moduleInputs "aside"
     // {
       "darwin/tern/tern-ui/work_data.py" = builtins.hashFile "sha256" workReader;
+      "agents/omp/aside/reader.py" = builtins.hashFile "sha256" ./aside/reader.py;
       "agents/omp/default.nix" = builtins.hashFile "sha256" ./default.nix;
       "agents/omp/managed.nix" = builtins.hashFile "sha256" ./managed.nix;
       "agents/omp/mcp.json" = builtins.hashFile "sha256" ./mcp.json;

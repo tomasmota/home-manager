@@ -269,8 +269,14 @@
       doCheck = true;
       checkPhase = ''
         runHook preCheck
-        cp ${agyCredentialTest} packages/ai/test/antigravity-cli-credentials.test.ts
+        # Adapt the archived fixture to agy 1.5.16's file storage and directory layout.
+        substitute ${agyCredentialTest} packages/ai/test/antigravity-cli-credentials.test.ts \
+          --replace-fail '{ SSH_TTY: "omp-agy-file-auth" }' \
+            '{ SSH_TTY: "omp-agy-file-auth", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }' \
+          --replace-fail 'const appData = args[args.indexOf("--app-data-dir") + 1];' \
+            'const appData = path.join(args[args.indexOf("--gemini-dir") + 1], "antigravity-cli");'
         bun test ./packages/ai/test/antigravity-cli-credentials.test.ts \
+          ./packages/ai/test/antigravity-cli-login.test.ts \
           ./packages/ai/test/antigravity-cli-host.test.ts
         bun test ./packages/coding-agent/test/ui/status/composer-facts.test.ts \
           ./packages/coding-agent/test/ui/status/native-bar.test.tsx
