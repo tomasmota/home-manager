@@ -26,8 +26,8 @@ guarded source line in the gitignored `shell/local.zsh`, so the wrapper precedes
 any stale `tern` in the system profile. Existing shells need a new shell or to
 source that file.
 
-Do not enable Tern-managed omp installation or background updates; omp stays
-Nix-managed.
+Leave Tern-managed omp installation and background updates off. Tern uses the
+[standalone omp](../../agents/omp/README.md) from `~/.local/bin`.
 
 From the repository, build only the pilot:
 

@@ -78,10 +78,7 @@ For a complete maintenance pass, follow [UPDATES.md](UPDATES.md), including non-
 
 ## Oh My Pi (omp)
 
-- omp is the local coding agent on macOS, installed through the pinned `omp`
-  flake input. Its native configuration lives in `agents/omp/`, alongside shared
-  instructions and public skills discovered through standard `~/.agents/` paths.
-  See `agents/omp/README.md`.
+- On macOS, [install and update omp separately](agents/omp/README.md). Home Manager owns its configuration, extensions, agents and shared skills.
 - OpenChamber is used through the homelab web UI; nothing is installed locally.
 
 ## Optional work git config + signing

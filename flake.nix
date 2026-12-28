@@ -11,8 +11,6 @@
       url = "github:LnL7/nix-darwin";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # Follow upstream; flake.lock fixes the revision until the next update.
-    omp.url = "github:can1357/oh-my-pi";
   };
 
   outputs = {
@@ -20,7 +18,6 @@
     nixpkgs,
     home-manager,
     nix-darwin,
-    omp,
     ...
   }: let
     # Common user and system settings
@@ -154,9 +151,6 @@
 
             home-manager = {
               useUserPackages = true;
-              # omp is a Mac-only addition; the Linux target must keep
-              # building without it, so it is only passed to this host.
-              extraSpecialArgs = {inherit omp;};
               users."${user}" = mkHomeModule {
                 username = user;
                 homeDirectory = macHome;

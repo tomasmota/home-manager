@@ -13,7 +13,8 @@ Runbook for an agent asked to update this repository. This is an update procedur
 
 | Surface | Procedure |
 | --- | --- |
-| Nix packages and flake inputs | Run `nix flake update` to regenerate `flake.lock`; this includes nixpkgs, Home Manager, nix-darwin and omp. Do not use a second installer or self-updater for Nix-owned tools. See [omp ownership and activation](agents/omp/README.md). |
+| Nix packages and flake inputs | Run `nix flake update` to regenerate `flake.lock` for nixpkgs, Home Manager and nix-darwin. Do not use a second installer or self-updater for Nix-owned tools. |
+| Standalone omp | Check with `omp update --check`. When authorized to update the binary, run `omp update` and the [Antigravity smoke test](agents/omp/README.md#antigravity-cli) before starting fresh sessions. |
 | Intentional compatibility pins | Review the constraints and linked upstream blockers in [flake.nix](flake.nix), including the separate Azure CLI input. Updating the lock does not advance revisions embedded in input URLs. Remove a workaround only after its blocker is resolved and the replacement is verified; otherwise retain it and report why. Apply the same rule to explicit plugin version and branch constraints. |
 | Tern SDK and plugins | Update the SDK, Tern Kube and Agent Scheduler `rev`/`hash` pairs in [darwin/tern.nix](darwin/tern.nix) from their upstream sources. Check compatibility with the installed native app and review the local Kube patch against upstream; do not drop it just to make an update build. Follow the [Tern guide](darwin/tern/README.md); never replace these managed plugins through Tern's installer. |
 | MCP package and schema references | Review the pinned Chrome DevTools MCP npm version and omp schema revision in [agents/omp/mcp.json](agents/omp/mcp.json). Keep arguments and schema compatible with their updated runtimes, preserving the intentional tool-category/privacy settings. Hosted MCP services are not locally installed packages. |

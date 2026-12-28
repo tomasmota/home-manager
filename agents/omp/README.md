@@ -3,11 +3,8 @@
 Mac-only: `default.nix` owns native omp configuration, including the installed
 files and extensions. Shared user instructions and public skills are locally
 owned alongside it in `../global/` and `../skills/`.
-The flake input follows upstream; `flake.lock` fixes the installed revision.
-Run commands below from the checkout root. Update only omp with
-`nix flake update omp`, or all inputs (including omp) with `nix flake update`.
-Apply with `sudo darwin-rebuild switch --flake .#macbook`, then start a fresh omp
-process. Installed `~/.omp/agent/` and shared `~/.agents/` paths stay unchanged.
+
+Install the [official binary](https://github.com/can1357/oh-my-pi#install) with `curl -fsSL https://omp.sh/install | sh -s -- --binary` into `~/.local/bin`. Run `omp update` there, then the [Antigravity check](#antigravity-cli) and start a fresh process. Only configuration changes need `sudo darwin-rebuild switch --flake .#macbook`.
 
 ## Ownership
 
@@ -77,20 +74,9 @@ costs in `models.yml`, so peak/off-peak estimates remain automatic.
 
 ### Antigravity CLI
 
-The native-auth patch lets `antigravity-cli` use agy's existing local login
-(`auth: none`), including enterprise licenses, without exporting credentials;
-run `agy` to sign in or change that account.
-Remove any saved omp `antigravity-cli` OAuth login with `/logout` first:
-explicit omp credentials otherwise retain their normal precedence.
-
-- [`agy-native-auth.patch`](agy-native-auth.patch) avoids omp's consumer-only
-  credential import when using native enterprise auth; track
-  [upstream external-auth support](https://github.com/can1357/oh-my-pi/issues/19444).
-- On omp updates, review/rebase the patch, run the Nix package's credential/host
-  tests and a real native agy tool-call smoke test before switching; remove the
-  patch once upstream supports this mode.
-- Native-account changes are not detected: restart omp and start a fresh
-  conversation after switching agy's login.
+- Sign in with `agy` (Google Cloud for Enterprise). The [extension](agy-native.ts) uses that login for `auth: none`; saved omp OAuth credentials still take precedence. Start a fresh conversation in a new process after changing accounts.
+- Keep the Mac signed in. Background Tern sessions [launch only agy](agy-login.sh) in the desktop login session so it can use Keychain. No credentials are exported.
+- After an update, run `agents/omp/agy-smoke.sh` from the checkout. It spends Enterprise quota on a file read and a restricted optimizer task in a temporary profile. The adapter uses internal APIs until [upstream Enterprise support](https://github.com/can1357/oh-my-pi/issues/21992) lands.
 
 ## Inco models
 

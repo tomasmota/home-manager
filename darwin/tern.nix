@@ -211,6 +211,7 @@
     "/bin"
     "/usr/sbin"
     "/sbin"
+    "${home}/.local/bin"
   ];
   plist = name:
     pkgs.writeText "org.nixos.${name}.plist"

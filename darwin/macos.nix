@@ -86,6 +86,7 @@ in {
     agent-usage = {
       environment = {
         HOME = home;
+        OMP_BIN = "${home}/.local/bin/omp";
         PATH = "/etc/profiles/per-user/${user}/bin:/run/current-system/sw/bin:/usr/bin:/bin";
       };
       command = ''
