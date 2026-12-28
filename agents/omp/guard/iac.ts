@@ -112,12 +112,12 @@ export function iac(cmd: Command): Intent | undefined {
   if (verb === "workspace" || verb === "env") {
     if (!sub || sub === "list" || sub === "show") return;
     if (sub === "new" || sub === "select") risk = "switch";
-    else if (sub !== "delete") return { risk: "ask", reason: "Unknown Terraform workspace operation" };
+    else if (sub !== "delete") return { risk: "ask", rule: "unknown-operation", reason: "Unknown Terraform workspace operation" };
     target = pos[start + 2] ?? "$";
   } else if (verb === "state") {
     if (!sub || /^(?:show|pull|list)$/.test(sub)) return;
     if ((sub === "mv" || sub === "rm") && inner.last("-dry-run", "--dry-run") === "true") return;
-    if (!/^(?:mv|rm|push|replace-provider)$/.test(sub)) return { risk: "ask", reason: "Unknown Terraform state operation" };
+    if (!/^(?:mv|rm|push|replace-provider)$/.test(sub)) return { risk: "ask", rule: "unknown-operation", reason: "Unknown Terraform state operation" };
   } else if (verb === "init") {
     const migration = ["-migrate-state", "--migrate-state", "-force-copy", "--force-copy"];
     if (!outer.has(...migration) && !inner.has(...migration) && !injected?.has(...migration)) return;
@@ -126,7 +126,7 @@ export function iac(cmd: Command): Intent | undefined {
   } else if (!/^(?:apply|destroy|import|taint|untaint|force-unlock|refresh|test)$/.test(verb)) {
     if (/^(?:plan|show|output|validate|fmt|providers|version)$/.test(verb)) return;
     if (verb.includes("$") || (tg && (verb === "exec" || (!forwarded && outer.tail.length)))) {
-      return { risk: "ask", reason: "Unknown infrastructure command" };
+      return { risk: "ask", rule: "unknown-operation", reason: "Unknown infrastructure command" };
     }
     return;
   }

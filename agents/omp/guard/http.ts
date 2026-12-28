@@ -18,18 +18,18 @@ function endpoint(raw: string, method: string): Intent | undefined {
   try {
     path = decodeURIComponent(url.pathname).replace(/\/+$/, "");
   } catch {
-    return { risk: "ask", reason: "unrecognized Google Cloud resource path" };
+    return { risk: "ask", rule: "unknown-operation", reason: "unrecognized Google Cloud resource path" };
   }
   if (method === "POST" && ((service === "logging" && path === "/v2/entries:list") ||
       (service === "cloudresourcemanager" && /^\/v\w+\/(organizations|folders):search$/.test(path)) ||
       /^\/v\w+\/(?:projects|organizations|folders|billingAccounts)\/[^:]+:(getIamPolicy|testIamPermissions)$/.test(path))) return;
 
   if (method === "DELETE" && service === "cloudresourcemanager" && /^\/v[\w.]+\/projects\/[^/]+$/.test(path)) {
-    return { risk: "deny", reason: "deletes a Google Cloud project" };
+    return { risk: "deny", rule: "project-deletion", reason: "deletes a Google Cloud project" };
   }
   if (/^(cloudbilling|billingbudgets|orgpolicy|accesscontextmanager)$/.test(service) ||
       /^\/v[\w.]+\/(organizations|folders|billingAccounts)(?:[/:]|$)/.test(path)) {
-    return { risk: "deny", reason: "changes Google Cloud organization, folder, billing or perimeter policy" };
+    return { risk: "deny", rule: "organization-policy", reason: "changes Google Cloud organization, folder, billing or perimeter policy" };
   }
 
   // Storage JSON, path-style XML and virtual-hosted XML all address buckets directly.
@@ -60,7 +60,7 @@ function endpoint(raw: string, method: string): Intent | undefined {
     }
     if (method === "POST" && service === "pubsub" && /\/topics\/[^/]+:publish$/.test(path)) return { risk: "change", targets: [project] };
   }
-  return { risk: "ask", reason: "Google Cloud API mutation" };
+  return { risk: "ask", rule: "api-mutation", reason: "Google Cloud API mutation" };
 }
 
 export function cloudHttp({ tool, args }: Command): Intent | undefined {

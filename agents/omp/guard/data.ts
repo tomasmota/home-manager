@@ -11,7 +11,7 @@ const flags = "--project_id --project-id --configuration --location --format --d
   " --description --expiration --view --view_udf_resource --materialized_view --set_label --clear_label --template_suffix -x --source" +
   " --default_kms_key --default_partition_expiration --default_table_expiration --params --member --role --etag --add_tags --remove_tags";
 const basic = ["--project_id", "--project-id", "--location", "-q", "--quiet"];
-const uncertain: Intent = { risk: "ask", reason: "BigQuery job or write destination cannot be determined" };
+const uncertain: Intent = { risk: "ask", rule: "query-destination", reason: "BigQuery job or write destination cannot be determined" };
 
 // Keep quoted identifiers distinct from keywords and never split a script at
 // a semicolon in a comment, string (including triple quotes) or identifier.
@@ -117,7 +117,7 @@ function statement(words: string[], write: Write): Intent | undefined {
       }
       while (/^(?:external|snapshot|materialized|temporary|temp|search|vector|all)$/.test(words[i])) i++;
       const kind = words[i++];
-      if (kind === "organization") return { risk: "deny", reason: "organization-wide BigQuery change" };
+      if (kind === "organization") return { risk: "deny", rule: "organization-policy", reason: "organization-wide BigQuery change" };
       if (kind === "project") parts = 1;
       else if (kind === "schema" || kind === "database") parts = 2;
       else if (kind === "index" || kind === "row") {
@@ -156,9 +156,9 @@ export function bq(cmd: Command): Intent | undefined {
   const args = cmd.args.some(a => lineComment.test(a)) ? cmd.args.map(a => lineComment.test(a) ? ` ${a}` : a) : cmd.args;
   const cli = parseArgs(args, args.includes("query") ? flags + " -n -s" : flags);
   const [verb, ...pos] = cli.tail.length ? cli.pos.concat(cli.tail) : cli.pos;
-  if (!verb || /^(?:ls|show|head|help|version|wait|mkdef|get-iam-policy)$/.test(verb) || cli.last("--help", "-h") === "true") return;
-
   let project = cli.last("--project_id", "--project-id");
+  cmd.targetHint = project;
+  if (!verb || /^(?:ls|show|head|help|version|wait|mkdef|get-iam-policy)$/.test(verb) || cli.last("--help", "-h") === "true") return;
   const dataset = cli.last("--dataset_id");
   const write: Write = (name, destructive = false, parts = 3, appendOrCreate = false) => {
     if (!name) return uncertain;

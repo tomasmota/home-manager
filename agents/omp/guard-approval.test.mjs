@@ -35,7 +35,10 @@ function confirmations(...answers) {
 }
 
 test("only Looks good preselects approval for non-destructive work; explicit rejection wins", async () => {
-  for (const [verdict, label] of [["routine", "Looks good"], ["check", "Worth checking"], ["mismatch", "Scope mismatch"]]) {
+  for (const [verdict, label] of [
+    ["routine", "Looks good"], ["read_only", "Review says read-only; guard requires confirmation"],
+    ["check", "Worth checking"], ["mismatch", "Scope mismatch"],
+  ]) {
     const ui = forms(reject);
     assert.equal(await requestApproval(ui, input, { ...review, verdict }, true), false);
     const [{ html }] = ui.prompts;
@@ -45,10 +48,21 @@ test("only Looks good preselects approval for non-destructive work; explicit rej
     assert.ok(html.includes(`<p>Guard rule: ${input.reason}</p>`));
     assert.ok(html.includes(`1 line of Bash · ${input.where}`));
     assert.ok(html.includes(`<pre>${input.source}</pre>`));
-    assert.deepEqual(html.match(/value="\w+" checked/g), [verdict === "routine" ? 'value="approve" checked' : 'value="reject" checked']);
+    assert.deepEqual(html.match(/value="\w+"(?: checked)?/g), verdict === "routine"
+      ? ['value="approve" checked', 'value="reject"']
+      : ['value="reject" checked', 'value="approve"']);
     assert.doesNotMatch(html, /value="inspect"/);
   }
   assert.equal(await requestApproval(forms(approve), input, { ...review, verdict: "mismatch" }), true);
+});
+
+test("Looks good lists approval first but keeps explicit opt-in for unclassified work and rollout grants", async () => {
+  for (const rollout of [undefined, "Upgrade workers"]) {
+    const ui = forms(reject);
+    assert.equal(await requestApproval(ui, input, review, !!rollout, rollout), false);
+    const [{ html }] = ui.prompts;
+    assert.deepEqual(html.match(/value="\w+"(?: checked)?/g).slice(0, 2), ['value="approve"', 'value="reject" checked']);
+  }
 });
 
 test("preview limits apply to total length, displayed line width and physical lines independently", async () => {

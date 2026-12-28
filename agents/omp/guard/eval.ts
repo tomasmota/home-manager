@@ -195,7 +195,7 @@ export function inspectEval(
   const runners = new Map<string, { declaration: Token; used: boolean }>();
   const forwarded = new Set<Token>();
   let infraInCell = false;
-  const unresolved: Finding = { level: "ask", reason: "eval builds an unresolved infrastructure command" };
+  const unresolved: Finding = { level: "ask", rule: "eval-unresolved", reason: "eval builds an unresolved infrastructure command" };
   function spend(size: number) {
     budget -= size;
     if (budget < 0) throw limit;
@@ -565,7 +565,7 @@ export function inspectEval(
   } catch (error) {
     if (error !== limit) throw error;
     if (scope) scope.eligible = false;
-    if (sawInfra || infra.test(code)) record({ level: "ask", reason: "eval exceeds the infrastructure analysis limit" });
+    if (sawInfra || infra.test(code)) record({ level: "ask", rule: "eval-limit", reason: "eval exceeds the infrastructure analysis limit" });
   }
   return finding;
 }

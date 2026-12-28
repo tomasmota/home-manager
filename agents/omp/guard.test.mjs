@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { check, checkEval, installGuard } from "./guard.ts";
+import { decisionLog } from "./guard/audit.ts";
 import { review } from "./guard/review.ts";
 
 const cwd = "/work/infra/live/dev";
@@ -250,9 +254,10 @@ test("nested interpreter depth cannot silently bypass inspection", () => {
   assert.ok(checkEval(`subprocess.run(${JSON.stringify(argv)})`, cwd, false, devRuntime));
 });
 
-function host({ id = "review", entries = [], kind = "main", hasUI = true, reviewer = async () => undefined, io } = {}) {
+function host({ id = "review", entries = [], kind = "main", hasUI = true, reviewer = async () => undefined, io, record } = {}) {
   const handlers = {};
   const reviews = [];
+  const decisions = [];
   let command;
   const statuses = [];
   const session = { file: `/sessions/${id}.jsonl`, entries };
@@ -265,7 +270,7 @@ function host({ id = "review", entries = [], kind = "main", hasUI = true, review
     cwd,
     hasUI,
     agent: { kind },
-    sessionManager: { getBranch: () => session.entries, getSessionFile: () => session.file },
+    sessionManager: { getBranch: () => session.entries, getSessionFile: () => session.file, getSessionId: () => id },
     ui: {
       setStatus: (_name, status) => statuses.push(status),
       notify: () => {},
@@ -275,9 +280,9 @@ function host({ id = "review", entries = [], kind = "main", hasUI = true, review
   installGuard(pi, (ctx, input) => {
     reviews.push({ ctx, input });
     return reviewer(ctx, input);
-  }, io);
+  }, io, record ?? (row => decisions.push(row)));
   return {
-    handlers, context, session, statuses, reviews,
+    handlers, context, session, statuses, reviews, decisions,
     command: args => command(args, context),
     start: () => handlers.session_start({}, context),
     call: (input, toolName = "bash") => handlers.tool_call({ toolName, input }, context),
@@ -291,6 +296,160 @@ const devChange = { command: "tofu apply" };
 const approve = { data: { decision: "approve" } };
 
 const routine = { verdict: "routine", summary: "Restarts web.", impact: "Pods will be replaced in turn." };
+
+function journal(t) {
+  const dir = mkdtempSync(join(tmpdir(), "guard-journal-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return join(dir, "guard");
+}
+
+const sessionId = "00000000-0000-4000-8000-000000000001";
+const toolCallId = "call_0123456789abcdef0123456789abcdef|fc_0123456789abcdef0123456789abcdef0123456789abcdef01";
+
+test("private JSONL joins the original call without command, chat, target, reviewer or form text", async t => {
+  const root = journal(t);
+  const marker = "sensitive-marker";
+  const h = host({
+    id: sessionId, entries: [{ type: "message", message: { role: "user", content: marker } }],
+    reviewer: async () => ({ ...routine, summary: marker, impact: marker }), record: decisionLog(root),
+  });
+  const input = {
+    code: `await sh("kubectl --context ${marker}-control delete pod preview --token=${marker}")\n// ${"x".repeat(220)}`,
+    title: marker, cwd: `../${marker}`, language: "js",
+  };
+  const answers = ["inspect", "approve", marker];
+  h.context.ui.formDialog = async () => ({ data: { decision: answers.shift(), notes: marker } });
+  const run = () => h.handlers.tool_call({ toolName: "eval", toolCallId, input }, h.context);
+  assert.equal(await run(), undefined);
+  assert.equal((await run())?.block, true);
+  assert.equal(h.reviews.length, 2);
+  assert.equal(await h.call({ command: marker }, "write"), undefined);
+  const rows = readdirSync(root).flatMap(name => {
+    const file = join(root, name);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    const contents = readFileSync(file, "utf8");
+    assert.doesNotMatch(contents, /sensitive-marker|--token|preview|await sh|\/sessions|\/work|x{100}/);
+    return contents.trimEnd().split("\n").map(line => JSON.parse(line));
+  });
+  assert.equal(statSync(root).mode & 0o777, 0o700);
+  assert.equal(rows.length, 2);
+  const [first, second] = rows;
+  assert.equal(first.sessionId, sessionId);
+  assert.equal(first.toolCallId, toolCallId);
+  assert.equal(first.tool, "eval");
+  assert.equal(first.program, "kubectl");
+  assert.equal(first.environment, "control");
+  assert.equal(first.rule, "replacement");
+  assert.equal(first.policy, "ask");
+  assert.equal(first.reviewer, "routine");
+  assert.equal(first.prompted, true);
+  assert.deepEqual(first.prompts.map(p => [p.preselected, p.decision]), [["reject", "inspect"], ["reject", "approve"]]);
+  assert.equal(first.outcome, "allow");
+  assert.equal(second.prompts[0].decision, "invalid");
+  assert.equal(second.outcome, "block");
+  assert.ok(Number.isFinite(Date.parse(first.timestamp)));
+  assert.ok(first.guardVersion);
+});
+
+test("UTC rollover retains exactly 90 dates and never prunes other files or links", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-01T23:59:59Z") });
+  const root = journal(t);
+  const h = host({ record: decisionLog(root) });
+  const read = { command: "gcloud compute url-maps list --project=example-playground" };
+  await h.call(read);
+  const first = join(root, "decisions-2026-01-01.jsonl");
+  const other = join(root, "other-2020-01-01.jsonl");
+  const link = join(root, "decisions-2020-01-01.jsonl");
+  writeFileSync(other, "unrelated");
+  symlinkSync(other, link);
+  t.mock.timers.tick(89 * 86_400_000);
+  await h.call(read);
+  assert.equal(existsSync(first), true);
+  const row = JSON.parse(readFileSync(first, "utf8"));
+  assert.deepEqual([row.classification, row.environment, row.reviewer, row.prompted, row.outcome],
+    ["no-change", "playground", "not-requested", false, "allow"]);
+  t.mock.timers.tick(1000);
+  await h.call(read);
+  assert.equal(existsSync(first), false);
+  assert.equal(readFileSync(link, "utf8"), "unrelated");
+  assert.equal(existsSync(join(root, "decisions-2026-03-31.jsonl")), true);
+  assert.equal(existsSync(join(root, "decisions-2026-04-01.jsonl")), true);
+});
+
+test("an unsafe journal never discloses a decision, changes a verdict or repeats warnings", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-01-01T00:00:00Z") });
+  const root = journal(t);
+  const file = join(root, "decisions-2026-01-01.jsonl");
+  const other = `${root}-private-marker`;
+  writeFileSync(other, "unrelated", { mode: 0o600 });
+  const h = host({ record: decisionLog(root) });
+  const warnings = [];
+  h.context.ui.notify = message => warnings.push(message);
+  h.context.ui.formDialog = async () => approve;
+  mkdirSync(root, { mode: 0o700 });
+  symlinkSync(other, file);
+  assert.equal(await h.call(restricted), undefined);
+  rmSync(file);
+  linkSync(other, file);
+  assert.equal((await h.call(destructive))?.block, true);
+  assert.equal(readFileSync(other, "utf8"), "unrelated");
+  rmSync(file);
+  chmodSync(root, 0o755);
+  assert.equal(await h.call({ command: "pwd" }), undefined);
+  assert.equal(existsSync(file), false);
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings[0], /private-marker|preview|\.jsonl/);
+});
+
+test("worker and nested decisions link to the root session and enclosing call, not the worker path", async () => {
+  const h = host({ id: `2026-01-01T12-00-00-000Z_${sessionId}/worker/private-marker`, kind: "sub" });
+  const nested = "js-bash-00000000-0000-4000-8000-000000000002";
+  const result = await h.handlers.tool_call({
+    toolName: "bash", toolCallId: nested, parentToolCallId: toolCallId, input: restart,
+  }, h.context);
+  assert.equal(result?.block, true);
+  const [row] = h.decisions;
+  assert.deepEqual([row.sessionId, row.agent, row.toolCallId, row.parentToolCallId], [sessionId, "sub", nested, toolCallId]);
+  assert.deepEqual([row.policy, row.via, row.outcome, row.reviewer, row.prompts], ["ask", "noninteractive", "block", "not-requested", []]);
+  assert.doesNotMatch(JSON.stringify(row), /private-marker/);
+});
+
+test("report the winning rule, even for mixed calls, alternate cwd, parse failures and guard off", async () => {
+  const h = host();
+  await h.start();
+  await h.command("off");
+  await h.call(devChange);
+  await h.call({ command: `${restart.command}; ${destructive.command}` });
+  await h.call({ ...devChange, cwd: "../prod" });
+  await h.call({ command: "gcloud compute list; done" });
+  await h.call(null, "eval");
+  assert.deepEqual(h.decisions.map(d => [d.guardOn, d.rule, d.environment, d.outcome]), [
+    [false, "guard-off", "dev", "allow"],
+    [false, "protected-target", "prod", "block"],
+    [false, "protected-target", "prod", "block"],
+    [false, "shell-parse", "unknown", "block"],
+    [false, "invalid-input", "unknown", "block"],
+  ]);
+  await h.handlers.session_shutdown({}, h.context);
+});
+
+test("record prompt defaults and outcomes without turning past choices into future approvals", async () => {
+  const h = host({ reviewer: async () => routine });
+  const input = { command: "kubectl --context staging rollout restart deployment/web" };
+  for (const answer of [approve, { data: { decision: "reject" } }, undefined, { ...approve, timedOut: true }]) {
+    h.context.ui.formDialog = async () => answer;
+    await h.call(input);
+  }
+  h.context.ui.formDialog = async (_html, opts) => { opts.onTimeout(); return approve; };
+  await h.call(input);
+  h.context.ui.formDialog = async () => { throw new Error("private-marker"); };
+  await h.call(input);
+  assert.deepEqual(h.decisions.map(d => [d.prompts[0].preselected, d.prompts[0].decision, d.outcome]), [
+    ["approve", "approve", "allow"], ["approve", "reject", "block"], ["approve", "cancel", "block"],
+    ["approve", "timeout", "block"], ["approve", "timeout", "block"], ["approve", "error", "block"],
+  ]);
+  assert.doesNotMatch(JSON.stringify(h.decisions), /private-marker/);
+});
 
 test("a routine review lets a named restart proceed in bash or literal eval without a prompt", async () => {
   const h = host({ reviewer: async () => routine });
@@ -369,8 +528,9 @@ test("main and workers can do the playground upgrade without review, not protect
 });
 
 test("rollout consent binds cluster, version and original pools; async submission is not readiness", async () => {
-  const { call, prompts, live, reviews, output } = rolloutHost("rollout");
+  const { call, prompts, live, reviews, output, decisions } = rolloutHost("rollout");
   assert.equal(await call(upgrade()), undefined);
+  assert.equal(decisions[0].prompts[0].decision, "rollout");
   assert.match(prompts[0], /value="reject" checked/);
   assert.match(prompts[0], /example-prod \/ us-central1 \/ prod.*alpha, beta/);
   const a = upgrade("alpha");
@@ -391,6 +551,8 @@ test("rollout consent binds cluster, version and original pools; async submissio
   const [submitted, duplicate] = await Promise.all([call(a), call(a)]);
   assert.equal(submitted, undefined);
   assert.equal(duplicate?.block, true);
+  assert.deepEqual(decisions.slice(-2).map(d => [d.via, d.prompts.length, d.outcome]).sort(),
+    [["rollout", 0, "allow"], ["rollout", 0, "block"]]);
   assert.equal((await call(upgrade("beta")))?.block, true);
   live.nodePools[0].version = version;
   output.nodes = `True v${version}\nFalse v${version}`;
@@ -433,7 +595,7 @@ test("rollout remediation only covers one UID-bound eviction of a replicated Dep
     deleteOptions: { preconditions: { uid: "pod-uid" } } });
   const command = `kubectl --context prod create --raw=/api/v1/namespaces/shop/pods/web-0/eviction -f - <<< '${body}'`;
   for (const choice of ["rollout", "eviction"]) {
-    const { call, live, output, prompts } = rolloutHost(choice);
+    const { call, live, output, prompts, decisions } = rolloutHost(choice);
     live.currentMasterVersion = version;
     assert.equal(await call(upgrade("alpha")), undefined);
     live.nodePools[0].status = "RECONCILING";
@@ -457,6 +619,7 @@ test("rollout remediation only covers one UID-bound eviction of a replicated Dep
     const before = prompts.length;
     assert.equal(await call({ command }), undefined);
     assert.equal(prompts.length, before);
+    assert.deepEqual([decisions.at(-1).via, decisions.at(-1).outcome], ["eviction", "allow"]);
     assert.equal((await call({ command }))?.block, true);
     live.nodePools[0].status = "RUNNING";
     live.nodePools[0].version = version;
@@ -724,35 +887,41 @@ test("parallel session trees share only their own switch, with no child or stale
   assert.equal((await child.call(devChange))?.block, true);
 });
 
-test("navigation or UI loss invalidates a pending routine review before it can allow or prompt", async () => {
+test("navigation or UI loss invalidates a pending review before it can allow or prompt", async () => {
+  const lookup = { command: "gcloud monitoring uptime list-configs --project=example-prod" };
   for (const change of ["branch", "session", "file", "ui"]) {
-    const advice = Promise.withResolvers();
-    const h = host({ reviewer: () => advice.promise });
-    let prompts = 0;
-    h.context.ui.formDialog = async () => { prompts++; return approve; };
-    const pending = h.call(restart);
-    assert.equal(h.reviews.length, 1);
-    if (change === "branch") await h.handlers.session_tree({}, h.context);
-    if (change === "session") await h.handlers.session_switch({ reason: "new" }, h.context);
-    if (change === "file") h.session.file = "/sessions/other.jsonl";
-    if (change === "ui") h.context.hasUI = false;
-    advice.resolve(routine);
-    assert.equal((await pending)?.block, true);
-    assert.equal(prompts, 0);
+    for (const [input, verdict] of [[restart, "routine"], [lookup, "read_only"]]) {
+      const advice = Promise.withResolvers();
+      const h = host({ reviewer: () => advice.promise });
+      let prompts = 0;
+      h.context.ui.formDialog = async () => { prompts++; return approve; };
+      const pending = h.call(input);
+      assert.equal(h.reviews.length, 1);
+      if (change === "branch") await h.handlers.session_tree({}, h.context);
+      if (change === "session") await h.handlers.session_switch({ reason: "new" }, h.context);
+      if (change === "file") h.session.file = "/sessions/other.jsonl";
+      if (change === "ui") h.context.hasUI = false;
+      advice.resolve({ ...routine, verdict });
+      assert.equal((await pending)?.block, true);
+      assert.equal(prompts, 0);
+    }
   }
 });
 
 test("a stale dialog cannot approve a pending call after navigation or UI loss", async () => {
   for (const navigate of [true, false]) {
-    const h = host({ id: "pending" });
+    const h = host({ id: sessionId });
     const dialog = Promise.withResolvers();
     const opened = Promise.withResolvers();
     h.context.ui.formDialog = () => { opened.resolve(); return dialog.promise; };
     const pending = h.call(restricted);
     await opened.promise;
+    h.context.sessionManager.getSessionId = () => "different-session";
     if (navigate) await h.handlers.session_tree({}, h.context);
     else h.context.hasUI = false;
     dialog.resolve(approve);
     assert.equal((await pending)?.block, true);
+    const [row] = h.decisions;
+    assert.deepEqual([row.sessionId, row.prompts[0].decision, row.via, row.outcome], [sessionId, "approve", "stale", "block"]);
   }
 });

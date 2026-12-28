@@ -7,6 +7,10 @@
 - Keep simple answers simple. Let visuals replace prose, not repeat it.
 - In Tern and omp, use `:::details` for optional depth and `:::tabs` for alternative views. Link claims directly to evidence (`path:line`, test case, job).
 
+# Delegation
+- Orchestrate by default to cover more ground in less time. Use as many parallel subagents as useful to explore alternatives, check edge cases and advance independent work simultaneously. Choose reasoning effort per task, up to max. Saving main context is a secondary benefit.
+- Give each subagent a clear scope and ask for concise findings with evidence. Keep coordination, integration and final verification in the main session.
+
 # Verification
 - When you make a change, show that it does what was requested and stays within scope. Use the smallest check that could reveal a meaningful mistake, scaling the evidence with risk and blast radius.
 - Report what you actually observed and any material gaps. Don't present static checks as evidence of live behavior or take unapproved actions to verify a change.

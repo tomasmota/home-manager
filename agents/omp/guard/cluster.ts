@@ -1,6 +1,6 @@
 import { delimiter, resolve } from "node:path";
 import { environment, parseArgs, type Command, type Intent, type ParsedArgs } from "./policy.ts";
-const unknown: Intent = { risk: "ask", reason: "unrecognized cluster operation" };
+const unknown: Intent = { risk: "ask", rule: "unknown-operation", reason: "unrecognized cluster operation" };
 const change: Intent = { risk: "change" };
 const routine: Intent = { risk: "change", autoEligible: true };
 const routineFlags = ["-n", "--namespace", "--context", "--cluster", "--request-timeout", "--timeout"];
@@ -100,7 +100,7 @@ function dryRun(args: ParsedArgs): boolean {
   return /^(?:true|t|1|client|server)$/i.test(args.last("--dry-run") ?? "");
 }
 
-const ambiguousReplacement: Intent = { risk: "ask", reason: "cannot resolve a single ordinary Kubernetes deletion or replacement" };
+const ambiguousReplacement: Intent = { risk: "ask", rule: "replacement", reason: "cannot resolve a single ordinary Kubernetes deletion or replacement" };
 const evictionPath = /^\/api\/v1\/namespaces\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\/pods\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\/eviction$/;
 
 function rawMutation(args: ParsedArgs): Intent {
@@ -109,7 +109,7 @@ function rawMutation(args: ParsedArgs): Intent {
   if (args.pos.length === 1 && args.pos[0] === "create" && !args.tail.length &&
       args.only(...routineFlags, "--raw", "-f", "--filename") && paths.length === 1 && evictionPath.test(paths[0]) &&
       files.length === 1 && files[0] === "-") {
-    return { risk: "ask", reason: "pod eviction requires verified rollout authorization" };
+    return { risk: "ask", rule: "eviction", reason: "pod eviction requires verified rollout authorization" };
   }
   return { risk: "destructive", reason: "writes directly to the Kubernetes API" };
 }
@@ -378,7 +378,7 @@ export function cluster(cmd: Command): Intent | undefined {
   switch (cmd.tool) {
     case "ks": return { risk: "switch", targets: cmd.args, reason: "selects a Kubernetes context interactively" };
     case "kn": return { risk: "switch", implicit: currentContext(cmd), reason: "changes the current Kubernetes namespace" };
-    case "knettool": return { risk: "ask", reason: "starts a debug pod on the active cluster" };
+    case "knettool": return { risk: "ask", rule: "debug-pod", reason: "starts a debug pod on the active cluster" };
     case "k":
     case "kubectl":
       args = parseArgs(cmd.args, kubectlFlags);
@@ -395,9 +395,11 @@ export function cluster(cmd: Command): Intent | undefined {
       break;
     case "argocd":
       args = parseArgs(cmd.args, argoFlags);
+      cmd.targetHint = args.last("--argocd-context", "--kube-context", "--dest-name");
       return affirmative(args, "--help", "-h") ? undefined : argocd(cmd, args);
     default: return;
   }
+  cmd.targetHint = args.last("--context", "--kube-context", "--cluster");
   if (!intent || affirmative(args, "--help", "-h")) return;
   return intent.risk === "ask" ? intent : withCluster(cmd, args, intent);
 }

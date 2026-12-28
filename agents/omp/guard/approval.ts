@@ -2,7 +2,10 @@ import type { ExtensionContext } from "@oh-my-pi/pi-coding-agent";
 import type { Review, ReviewInput } from "./review.ts";
 
 const APPROVAL_TIMEOUT = 120_000;
-const verdicts = { routine: "Looks good", check: "Worth checking", mismatch: "Scope mismatch" };
+const verdicts = {
+  read_only: "Review says read-only; guard requires confirmation",
+  routine: "Looks good", check: "Worth checking", mismatch: "Scope mismatch",
+};
 
 function escapeHtml(text: string): string {
   return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
@@ -29,16 +32,22 @@ function preview(source: string, lines: number): string | undefined {
 }
 
 export type Approval = boolean | "rollout" | "eviction";
+export type Prompt = {
+  surface: "form" | "confirm";
+  preselected: "approve" | "reject";
+  decision: "approve" | "reject" | "inspect" | "rollout" | "eviction" | "cancel" | "timeout" | "invalid" | "error";
+};
 
-function card(title: string, details: string[], script: string | undefined, canApprove: boolean, preferApproval: boolean, rollout?: string): string {
+function card(title: string, details: string[], script: string | undefined, approval: "selected" | "first" | "last" | undefined, rollout?: string): string {
+  const reject = `<label><input type="radio" name="decision" value="reject"${approval === "selected" ? "" : " checked"}> Reject</label>`;
+  const approve = approval ? `<label><input type="radio" name="decision" value="approve"${approval === "selected" ? " checked" : ""}> Approve once</label>` : "";
   return `<form>
     <h2>${title}</h2>
-    ${canApprove ? "" : "<p>View the full script before approving.</p>"}
+    ${approval ? "" : "<p>View the full script before approving.</p>"}
     ${details.map(text => `<p>${escapeHtml(text)}</p>`).join("\n")}
     ${script === undefined ? "" : `<pre>${escapeHtml(script)}</pre>`}
-    <label><input type="radio" name="decision" value="reject"${preferApproval ? "" : " checked"}> Reject</label>
-    ${canApprove ? `<label><input type="radio" name="decision" value="approve"${preferApproval ? " checked" : ""}> Approve once</label>` : ""}
-    ${canApprove && rollout ? `<p>${escapeHtml(rollout)}</p>
+    ${approval === "last" ? reject + approve : approve + reject}
+    ${approval && rollout ? `<p>${escapeHtml(rollout)}</p>
     <label><input type="radio" name="decision" value="rollout"> Approve rollout only</label>
     <label><input type="radio" name="decision" value="eviction"> Approve rollout and one verified Deployment pod eviction on a draining node</label>` : ""}
     ${script === undefined ? '<label><input type="radio" name="decision" value="inspect"> View full script</label>' : ""}
@@ -47,8 +56,10 @@ function card(title: string, details: string[], script: string | undefined, canA
 
 export async function requestApproval(
   ui: ExtensionContext["ui"], input: ReviewInput, review: Review | undefined, nonDestructive = false, rollout?: string,
+  prompts?: Prompt[],
 ): Promise<Approval> {
-  const preferApproval = !rollout && nonDestructive && review?.verdict === "routine";
+  // A routine verdict controls the order, not permission to default to Yes.
+  const approval = review?.verdict !== "routine" ? "last" : nonDestructive && !rollout ? "selected" : "first";
   // The host can reset its countdown on input, submit the current values on
   // timeout, or ignore the timeout. Bound both dialogs by one wall deadline.
   const deadline = Date.now() + APPROVAL_TIMEOUT;
@@ -73,22 +84,39 @@ export async function requestApproval(
       const canApprove = script !== undefined || (form !== undefined && review !== undefined);
       const options = { signal: controller.signal, timeout: deadline - Date.now(), onTimeout: cancel };
       if (options.signal.aborted || options.timeout <= 0) return false;
+      if (!form && typeof ui.confirm !== "function") return false;
+      const preferApproval = canApprove && approval === "selected";
+      const prompt: Prompt = {
+        surface: form ? "form" : "confirm", preselected: preferApproval ? "approve" : "reject", decision: "error",
+      };
+      prompts?.push(prompt);
       let decision: unknown;
+      let timedOut = false;
       if (form) {
-        const result = await Promise.race([expired.promise, form(card(headline, text, script, canApprove, preferApproval, rollout), options)]);
-        if (!result || (result.timedOut !== undefined && result.timedOut !== false)) return false;
-        decision = result.data?.decision;
+        const result = await Promise.race([expired.promise, form(card(headline, text, script, canApprove ? approval : undefined, rollout), options)]);
+        timedOut = result?.timedOut !== undefined && result.timedOut !== false;
+        decision = result ? result.data?.decision : "cancel";
       } else {
         const question = canApprove ? "Approve once?" : "View full script before deciding?";
         const message = text.join("\n") + (script === undefined ? "" : `\n\n${script}`);
-        const initialIndex = canApprove && preferApproval ? 0 : 1;
+        const initialIndex = preferApproval ? 0 : 1;
         const yes = await Promise.race([expired.promise, ui.confirm(`${headline} — ${question}`, message, { ...options, initialIndex })]);
-        if (yes !== true) return false;
-        decision = canApprove ? "approve" : "inspect";
+        decision = yes === true ? (canApprove ? "approve" : "inspect") : yes === false ? "reject" : "cancel";
       }
-      if (options.signal.aborted || Date.now() >= deadline) return false;
-      if (canApprove && rollout && (decision === "rollout" || decision === "eviction")) return decision;
-      if (decision !== "inspect" || script !== undefined) return canApprove && decision === "approve";
+      if (timedOut || options.signal.aborted || Date.now() >= deadline) {
+        prompt.decision = "timeout";
+        return false;
+      }
+      if (canApprove && rollout && (decision === "rollout" || decision === "eviction")) {
+        prompt.decision = decision;
+        return decision;
+      }
+      if (decision !== "inspect" || script !== undefined) {
+        const approved = canApprove && decision === "approve";
+        prompt.decision = approved ? "approve" : decision === "reject" || decision === "cancel" ? decision : "invalid";
+        return approved;
+      }
+      prompt.decision = "inspect";
       script = visible(input.source, true);
     }
   } catch {

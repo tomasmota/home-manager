@@ -1,4 +1,10 @@
-export type Finding = { level: "ask" | "deny"; reason: string };
+// Only fixed rule IDs may leave the guard. Reasons are for the interactive UI.
+type Rule = "protected-target" | "switch-target" | "implicit-target" | "unknown-target" | "destructive-change" |
+  "unknown-operation" | "ambiguous-lookup" | "upgrade-shape" | "credential-revocation" | "project-deletion" |
+  "configuration" | "organization-policy" | "flags-file" | "account-owner" | "replacement" | "eviction" |
+  "debug-pod" | "query-destination" | "api-mutation" | "nested-limit" | "eval-unresolved" | "eval-limit" |
+  "shell-parse" | "shell-executable" | "shell-parser-unavailable" | "shell-limit" | "approval-required" | "forbidden";
+export type Finding = { level: "ask" | "deny"; reason: string; rule: Rule };
 export type Env = Record<string, string | undefined>;
 export type RuntimeContext = {
   env?: Env;
@@ -16,21 +22,33 @@ export type Command = {
   unsetVars?: string[];
   clearEnv?: boolean;
   stdin?: string;
+  // An explicit selector for reporting reads and unknown operations only.
+  targetHint?: string;
+  // Index in args -> enforced shell pattern for a single quoted scalar,
+  // or "*" if the variable is quoted but its contents are unknown.
+  quotedArgs?: Map<number, string>;
 };
 export type Upgrade = { project: string; location: string; cluster: string; version: string; pool?: string };
 export type Intent = {
   risk: "change" | "destructive" | "switch" | "ask" | "deny";
   autoEligible?: boolean;
+  lookupCandidate?: boolean;
   aiCluster?: boolean;
   upgrade?: Upgrade;
   podDelete?: boolean;
   targets?: string[];
   implicit?: string;
   reason?: string;
+  rule?: Rule;
 };
 
-// Unset until the first classified operation. Later commands can only downgrade it.
-export type ReviewScope = { eligible?: "auto" | "prompt" | false; upgrade?: Upgrade };
+// Shared across the entire call. Neither kind of review can authorize a mix
+// of unrecognized lookups and changes, even changes allowed on their own.
+export type ReviewScope = { eligible?: "auto" | "prompt" | "read_only" | false; upgrade?: Upgrade };
+
+export function restrictToLookup(scope: ReviewScope) {
+  scope.eligible = scope.eligible === undefined || scope.eligible === "read_only" ? "read_only" : false;
+}
 
 const PROD = /(?:^|[^a-z0-9])(?:prod(?:uction)?|prd)\d*(?![a-z0-9])/i;
 const CONTROL = /(?:^|[^a-z0-9])control\d*(?![a-z0-9])/i;
@@ -64,7 +82,7 @@ export function decide(tool: string, intent: Intent | undefined, on: boolean): F
   const { risk, targets, implicit, reason } = intent;
   if (risk === "deny" || risk === "ask") {
     const fallback = risk === "deny" ? "blocked infrastructure operation" : "infrastructure operation requires approval";
-    return { level: risk, reason: `${tool}: ${reason ?? fallback}` };
+    return { level: risk, reason: `${tool}: ${reason ?? fallback}`, rule: intent.rule ?? (risk === "deny" ? "forbidden" : "approval-required") };
   }
 
   const active = implicit === undefined ? undefined : environment(implicit);
@@ -78,19 +96,19 @@ export function decide(tool: string, intent: Intent | undefined, on: boolean): F
     if (kind !== "safe" && !(intent.aiCluster && targets?.length === 1 && target)) allSafe = false;
   }
 
-  function finding(level: Finding["level"], why: string): Finding {
-    return { level, reason: `${tool}: ${why}${reason ? ` (${reason})` : ""}` };
+  function finding(level: Finding["level"], rule: Rule, why: string): Finding {
+    return { level, rule: intent?.rule ?? rule, reason: `${tool}: ${why}${reason ? ` (${reason})` : ""}` };
   }
   if (prod || control) {
     const name = prod ? "production" : "the control environment";
-    if (risk === "switch") return finding("deny", `switches the active target to ${name}`);
-    if (risk === "destructive") return finding("deny", `destructive operation against ${name}`);
-    return finding("ask", `changes ${name}`);
+    if (risk === "switch") return finding("deny", "protected-target", `switches the active target to ${name}`);
+    if (risk === "destructive") return finding("deny", "protected-target", `destructive operation against ${name}`);
+    return finding("ask", "protected-target", `changes ${name}`);
   }
-  if (risk === "switch") return finding("ask", "changes active infrastructure configuration");
-  if (!targets?.length || active !== undefined) return finding("ask", "uses an implicit or missing target");
-  if (!allSafe) return finding("ask", "not all targets are known development or playground environments");
-  if (on && risk === "destructive") return finding("ask", "destructive operation or infrastructure state change");
+  if (risk === "switch") return finding("ask", "switch-target", "changes active infrastructure configuration");
+  if (!targets?.length || active !== undefined) return finding("ask", "implicit-target", "uses an implicit or missing target");
+  if (!allSafe) return finding("ask", "unknown-target", "not all targets are known development or playground environments");
+  if (on && risk === "destructive") return finding("ask", "destructive-change", "destructive operation or infrastructure state change");
 }
 
 export type ParsedArgs = {

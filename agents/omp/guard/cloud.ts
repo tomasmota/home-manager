@@ -13,6 +13,7 @@ const GCLOUD_VALUES =
 const locations = ["--location", "--region", "--zone", "-z"];
 const iamCheckValues = ["--permission", "--principal-email", "--destination-ip", "--destination-port",
   "--request-time", "--resource-name", "--resource-service", "--resource-type"];
+const roleValues = ["--title", "--permissions", "--stage"];
 const gkeValues = ["--cluster-version", "--node-pool", "--num-nodes", "--min-nodes", "--max-nodes",
   "--total-min-nodes", "--total-max-nodes", "--max-surge-upgrade", "--max-unavailable-upgrade", "--machine-type",
   "--node-locations", "--release-channel", "--maintenance-window", "--update-labels", "--remove-labels",
@@ -28,6 +29,8 @@ function gcloudOptions(args: string[]): ParsedArgs {
   const service = opts.pos[index];
   const resource = opts.pos[index + 1];
   const extra = service === "container" && (resource === "clusters" || resource === "node-pools") ? gkeArguments :
+    service === "certificate-manager" && resource === "maps" && opts.pos[index + 2] === "entries" ? ["--map"] :
+    service === "iam" && resource === "roles" && opts.pos[index + 2] === "create" ? roleValues :
     service === "policy-troubleshoot" && resource === "iam" ? iamCheckValues : undefined;
   return extra && args.some(arg => extra.includes(arg)) ? parseArgs(args, `${GCLOUD_VALUES} ${extra.join(" ")}`) : opts;
 }
@@ -115,6 +118,20 @@ const readValues = ["--project", "--configuration", "--format", "--verbosity", "
   "--billing-project", "--impersonate-service-account", "--flatten", "--trace-token"];
 const readSwitches = ["--quiet", "-q", "--log-http", "--user-output-enabled", "--no-user-output-enabled"];
 
+// A read-shaped path is evidence for review, never permission by itself.
+// Unknown groups can hide a mutation followed by a resource named "list".
+function lookupCandidate(opts: ParsedArgs, unknownPath?: number): boolean {
+  if (opts.tail.length) return false;
+  // cloudRead already identified the lookup; only its arguments were unfamiliar.
+  let lookup = unknownPath === undefined;
+  for (let i = unknownPath ?? 1; i < opts.pos.length; i++) {
+    const word = opts.pos[i];
+    if (CHANGES.has(word) || word === "upgrade" || word.startsWith("@")) return false;
+    if (READS.has(word) || /^(?:get|list|describe|search|show|read|lookup|inspect)(?:-|$)/.test(word)) lookup = true;
+  }
+  return lookup;
+}
+
 function cloudRead(cmd: Command, opts: ParsedArgs): Intent | undefined {
   const [, resource, arg, operation] = opts.pos;
   const iam = resource === "iam";
@@ -124,7 +141,7 @@ function cloudRead(cmd: Command, opts: ParsedArgs): Intent | undefined {
   if (opts.pos.length === (iam ? 3 : config ? 2 : 4) && (config || (operand && !/^[-@]/.test(operand))) &&
       (!iam || (opts.has("--permission") && opts.has("--principal-email"))) &&
       directFlags(cmd, opts, [...readValues, ...values], readSwitches)) return;
-  return { risk: "ask", reason: "ambiguous cloud lookup" };
+  return { risk: "ask", rule: "ambiguous-lookup", reason: "ambiguous cloud lookup", lookupCandidate: lookupCandidate(opts) };
 }
 
 const gkeName = /^[a-z](?:[a-z0-9-]*[a-z0-9])?$/;
@@ -169,7 +186,7 @@ function clusterUpgrade(cmd: Command, opts: ParsedArgs): Intent {
       (format !== undefined && !/^(?:json|yaml|value|table|csv)(?:\([\w., ]+\))?$/.test(format)) ||
       (opts.has("--verbosity") && !/^(?:none|error|warning|info|debug|critical)$/.test(opts.last("--verbosity")!)) ||
       gkeOverride(cmd) || !directFlags(cmd, opts, [...gkeTargetValues, "--cluster-version", "--node-pool"], [...gkeSwitches, "--master"])) {
-    return { risk: "ask", reason: "ambiguous or unsupported GKE upgrade" };
+    return { risk: "ask", rule: "upgrade-shape", reason: "ambiguous or unsupported GKE upgrade" };
   }
   const upgrade: NonNullable<Intent["upgrade"]> = { project, location, cluster, version };
   if (pool) upgrade.pool = pool;
@@ -230,22 +247,35 @@ function routineCloud(opts: ParsedArgs): boolean {
   return false;
 }
 
-// These groups aren't in GROUPS: keep their static ask, even for an exact read.
-function computeLookup(opts: ParsedArgs): Intent | undefined {
-  const [, resource, verb, name] = opts.pos;
-  const zonal = resource === "reservations" || resource === "accelerator-types";
-  if (!zonal && resource !== "ssl-policies" && resource !== "forwarding-rules") return;
-  if (opts.tail.length || (zonal ? opts.has("--region", "--global") : opts.has("--zone"))) return;
-  if (opts.values("--zone", "--region", "--global").length > 1) return;
-  if (verb === "list" && opts.pos.length === 3) {
-    if (!opts.only("--project", "--format", "--zone", "--region", "--global", "--filter", "--sort-by", "--limit", "--page-size")) return;
-  } else if (verb !== "describe" || opts.pos.length !== 4 || !/^[a-z0-9][a-z0-9-]*$/.test(name) ||
-      !opts.only("--project", "--format", "--zone", "--region", "--global")) return;
-  const targets = opts.values("--project");
-  if (targets.length !== 1 || !/^[a-z][a-z0-9-]*$/.test(targets[0])) return;
-  if (opts.values("--filter", "--format", "--zone", "--region", "--sort-by", "--limit", "--page-size")
-      .some(value => !value || /^[-@]/.test(value))) return;
-  return { risk: "ask", targets, reason: `inspects Compute ${resource}`, autoEligible: true };
+// Recognize reads only. Adding these collections to GROUPS would also enable
+// the generic mutation rules for operations we don't yet classify.
+const regionalCompute = /^(?:forwarding-rules|ssl-policies|target-https?-proxies|url-maps)$/;
+const globalSwitches = [...readSwitches, "--global"];
+const listValues = [...readValues, "--filter", "--sort-by", "--limit", "--page-size"];
+
+function resourceLookup(cmd: Command, opts: ParsedArgs): boolean {
+  const [service, resource, sub] = opts.pos;
+  if (service !== "compute" && service !== "certificate-manager") return false;
+  const entries = resource === "maps" && sub === "entries";
+  const endpoints = resource === "network-endpoint-groups";
+  const index = entries ? 3 : 2;
+  const verb = opts.pos[index];
+  if (verb === "list") {
+    if (opts.pos.length !== index + 1) return false;
+  } else if ((verb !== "describe" && !(endpoints && verb === "list-network-endpoints")) ||
+      opts.pos.length !== index + 2 || !/^\w[\w.-]*$/.test(opts.pos[index + 1])) return false;
+
+  const targets = opts.values("--project", "--configuration");
+  if (targets.length !== 1 || !/^\w[\w.-]*$/.test(targets[0])) return false;
+  const values = verb === "describe" ? readValues : listValues;
+  if (service === "certificate-manager") {
+    if (entries) return opts.has("--map") && directFlags(cmd, opts, [...values, "--location", "--map"], readSwitches);
+    return (resource === "maps" || resource === "dns-authorizations") && directFlags(cmd, opts, [...values, "--location"], readSwitches);
+  }
+  if (resource === "reservations" || resource === "accelerator-types") return directFlags(cmd, opts, [...values, "--zone"], readSwitches);
+  if (!endpoints && !regionalCompute.test(resource)) return false;
+  if (opts.has("--global") && opts.has("--region", "--zone")) return false;
+  return directFlags(cmd, opts, endpoints ? [...values, "--region", "--zone"] : [...values, "--region"], globalSwitches);
 }
 
 function configuredProject(cmd: Command, name?: string): string | undefined {
@@ -274,11 +304,34 @@ function resourceProject(resource: string): string | undefined {
   return /@([^.@/]+)\.iam\.gserviceaccount\.com(?:\/|$)/.exec(resource)?.[1];
 }
 
+// A new account or custom role takes a local ID. An existing account is
+// addressed by email and can belong to a different project than --project.
+function quotedIamProject(cmd: Command, opts: ParsedArgs): string | undefined {
+  const [service, group, verb, id] = opts.pos;
+  const pattern = cmd.quotedArgs?.get(3);
+  const project = opts.last("--project");
+  if (!pattern || !project || !gkeName.test(project) || environment(project) !== "safe" || opts.pos.length !== 4 ||
+      cmd.args[0] !== service || cmd.args[1] !== group || cmd.args[2] !== verb || cmd.args[3] !== id) return;
+  const values = ["--project", "--format", "--verbosity"];
+  if (verb === "create" && (group === "service-accounts" || group === "roles")) {
+    values.push("--description", ...group === "roles" ? roleValues : ["--display-name"]);
+  } else if (verb === "add-iam-policy-binding" && group === "service-accounts") {
+    const owner = /^[a-z][a-z0-9-]*\*?@([a-z][a-z0-9-]*)\.iam\.gserviceaccount\.com$/.exec(pattern)?.[1];
+    if (owner !== project || !opts.has("--member") || !opts.has("--role")) return;
+    values.push("--member", "--role", "--condition");
+  } else return;
+  if (directFlags(cmd, opts, values, ["--quiet", "-q"])) return project;
+}
+
 function scope(cmd: Command, opts: ParsedArgs, service: string, verb: string, operands: string[]): Pick<Intent, "targets" | "implicit"> {
   const first = operands[0] ?? "";
   if (service === "projects") return { targets: [resourceProject(first) ?? first] };
   const account = opts.last("--iam-account");
   if (account !== undefined) return { targets: [resourceProject(account) ?? ""] };
+  if (service === "iam" && cmd.quotedArgs) {
+    const project = quotedIamProject(cmd, opts);
+    if (project) return { targets: [project] };
+  }
   if (service === "iam" && opts.pos[1] === "service-accounts" && opts.pos[2] === verb && verb !== "create") {
     return { targets: [resourceProject(first) ?? ""] };
   }
@@ -365,11 +418,8 @@ export function cloud(cmd: Command): Intent | undefined {
   const gsutil = cmd.tool === "gsutil";
   if (!gsutil && cmd.tool !== "gcloud") return;
   const opts = gsutil ? gsutilOptions(cmd.args) : gcloudOptions(cmd.args);
+  cmd.targetHint = gsutil ? opts.last("-p") : opts.last("--project");
   const words = opts.pos;
-  if (!gsutil && words[0] === "compute") {
-    const lookup = computeLookup(opts);
-    if (lookup) return lookup;
-  }
   if (!gsutil && /^(alpha|beta|preview)$/.test(words[0])) words.shift();
   const [service, sub] = words;
   if (opts.has("--help") || (!gsutil && opts.has("-h")) || /^(help|version|info|topic)$/.test(service)) return;
@@ -387,16 +437,22 @@ export function cloud(cmd: Command): Intent | undefined {
   const operands = words.slice(index + 1);
   if (opts.tail.length) operands.push(...opts.tail);
 
-  if (service === "auth" && verb === "revoke") return { risk: "deny", reason: "revokes Google Cloud credentials" };
-  if (service === "projects" && verb === "delete") return { risk: "deny", reason: "deletes a Google Cloud project" };
+  if (service === "auth" && verb === "revoke") return { risk: "deny", rule: "credential-revocation", reason: "revokes Google Cloud credentials" };
+  if (service === "projects" && verb === "delete") {
+    cmd.targetHint = operands[0];
+    return { risk: "deny", rule: "project-deletion", reason: "deletes a Google Cloud project" };
+  }
   if (service === "config") {
     if (verb === "activate" && sub === "configurations") {
       return { risk: "switch", targets: [configuredProject(cmd, operands[0] ?? "") ?? ""], reason: "activates a Google Cloud configuration" };
     }
     if (verb === "set" && /^(core\/)?project$/.test(operands[0])) return { risk: "switch", targets: [operands[1] ?? ""] };
-    return { risk: "ask", reason: "changes Google Cloud CLI configuration" };
+    return { risk: "ask", rule: "configuration", reason: "changes Google Cloud CLI configuration" };
   }
-  if (!CHANGES.has(verb)) return { risk: "ask", reason: "unrecognized cloud operation" };
+  if (!CHANGES.has(verb)) {
+    if (!gsutil && resourceLookup(cmd, opts)) return;
+    return { risk: "ask", rule: "unknown-operation", reason: "unrecognized cloud operation", lookupCandidate: lookupCandidate(opts, index) };
+  }
   let intent: Intent | undefined;
   if (gsutil || service === "storage") {
     intent = storage(cmd, opts, verb, operands);
@@ -408,7 +464,7 @@ export function cloud(cmd: Command): Intent | undefined {
         (service === "resource-manager" && sub === "folders") || (orgPolicy && !scopedPolicy) ||
         opts.has("--organization", "--folder", "--billing-account") ||
         [operands[0], ...opts.values("--parent", "--scope", "--resource")].some(value => /^(?:(?:https?:)?\/\/[^/]+\/(?:v\d+\/)?)?(organizations|folders|billingAccounts)\//.test(value))) {
-      return { risk: "deny", reason: "changes Google Cloud organization, folder, billing or perimeter policy" };
+      return { risk: "deny", rule: "organization-policy", reason: "changes Google Cloud organization, folder, billing or perimeter policy" };
     }
     const resource = words[index - 1];
     const singleVm = service === "compute" && resource === "instances" && operands.length === 1 && !/[$*?,{}\[\]]/.test(operands[0]);
@@ -423,12 +479,16 @@ export function cloud(cmd: Command): Intent | undefined {
       intent = { risk: destructive ? "destructive" : "change", ...target };
       if (!destructive && routineCloud(opts)) intent.autoEligible = true;
       if (verb.includes("iam-policy")) intent.reason = "changes an IAM policy";
+      if (service === "iam" && sub === "service-accounts" && words[2] === verb && verb !== "create" && target.targets?.[0] === "") {
+        intent.rule = "account-owner";
+        intent.reason = "cannot verify the service account's owning project from its address; --project alone is not enough";
+      }
     }
     if (service === "container" && (sub === "clusters" || sub === "node-pools")) narrowGke(cmd, opts, intent, verb, operands);
   }
   // A flags file can supply additional targets. Preserve any visible production denial.
   if (opts.has("--flags-file")) {
-    if (!intent) return { risk: "ask", reason: "cloud transfer options are supplied by a file" };
+    if (!intent) return { risk: "ask", rule: "flags-file", reason: "cloud transfer options are supplied by a file" };
     intent.targets?.push("");
   }
   return intent;

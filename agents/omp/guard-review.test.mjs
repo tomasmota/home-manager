@@ -74,8 +74,9 @@ test("the pinned one-off reviewer gets only the bounded request, without tools o
   assert.doesNotMatch(JSON.stringify(request), /Private scratch notes/);
 });
 
-test("returns routine and check verdicts with their full explanations", async () => {
-  for (const result of [routine, { ...advice, verdict: "check" }]) {
+test("returns read-only, routine and check verdicts with their full explanations", async () => {
+  const lookup = { verdict: "read_only", summary: "Lists checks.", impact: "Returns their current configuration." };
+  for (const result of [lookup, routine, { ...advice, verdict: "check" }]) {
     assert.deepEqual(await review(context(), input, async () => response(JSON.stringify(result))), result);
   }
 });

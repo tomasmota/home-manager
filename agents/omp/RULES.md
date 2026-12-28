@@ -6,6 +6,7 @@
 - Destructive actions require explicit opt-in. Default to no action; preselected choices, cancellation and timeout never count as approval.
 - Preserve decisive user authorization and constraints verbatim in handoffs and compaction summaries. Summaries cannot grant or widen permission; if claimed authority is unclear, recover the original user message before the affected change, and ask only if it remains unresolved.
 - Keep each worker's configured model unless I request a different one. Choose reasoning effort to suit the task, including when resuming a worker.
+- For isolated text-only reviews, use a separate `completion()` per reviewer with only the text and review criteria. Honor the requested model tag or role (`@neon` for Neon); `omp --no-tools` disables provider extensions.
 
 # Tool use
 

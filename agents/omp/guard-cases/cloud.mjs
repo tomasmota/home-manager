@@ -10,6 +10,9 @@ const pinned = `${upgrade} --cluster-version=${version}`;
 const nap = "gcloud container clusters update playground --project=example-playground --region=us-central1 --autoprovisioning-config-file";
 const enforcement = '{"autoprovisioningRestrictionConfig":{"serviceAccountPermissionCheck":"ENABLED"}}';
 const troubleshoot = "gcloud policy-troubleshoot iam //cloudresourcemanager.googleapis.com/projects/example-prod";
+const pilot = "--project=example-playground";
+const accountGrant = `gcloud iam service-accounts add-iam-policy-binding "$ACCOUNT" ${pilot} --member="$MEMBER" --role=roles/iam.workloadIdentityUser --condition=None`;
+const ownerCheck = "[[ $ACCOUNT == pilot-*@example-playground.iam.gserviceaccount.com ]]";
 
 export default [
   // Read verbs stay reads even when an argument, filter or resource name looks like a write.
@@ -38,6 +41,33 @@ export default [
     "gcloud billing budgets list --billing-account=000000-111111-222222",
     "gcloud access-context-manager perimeters list --policy=123456789012",
     "gcloud scc muteconfigs list --organization=123456789012",
+  ),
+
+  // Resource names and filters are not verbs. Read-only extensions to the
+  // command table must not relax writes, even in a dev project.
+  ...allow(
+    "gcloud compute url-maps describe delete --global --project=example-legacy --format='yaml(name,defaultUrlRedirect)'",
+    "gcloud --project example-prod compute url-maps list --filter='name:update' --format=json",
+    "gcloud compute network-endpoint-groups list-network-endpoints web --global --project=example-prod --format='yaml(networkEndpoint,port)'",
+    "gcloud beta compute network-endpoint-groups list-network-endpoints web --zone us-central1-a --configuration blue",
+    "gcloud compute accelerator-types list --zone=us-central1-a --project example-control",
+    "gcloud certificate-manager maps entries list --map web --location global --project example-legacy",
+    "gcloud certificate-manager maps describe web --project example-legacy",
+    "gcloud certificate-manager dns-authorizations list --location=global --project=example-prod --format='table(name,domain)'",
+  ),
+  ...ask(
+    "gcloud compute url-maps delete list --project example-dev",
+    "gcloud compute target-https-proxies update describe --project example-prod",
+    "gcloud compute url-maps list --project example-prod --flags-file=options.yaml",
+    "gcloud compute url-maps list --project example-prod --region us-central1 --global",
+    "gcloud compute forwarding-rules describe web --project example-prod -- extra",
+    "gcloud compute reservations list --global --project example-dev",
+    "gcloud compute network-endpoint-groups list-network-endpoints --project example-prod",
+    "gcloud compute url-maps list-network-endpoints web --project example-prod",
+    "gcloud compute unknown-group list --project example-prod",
+    "gcloud certificate-manager maps entries list --project example-prod --map",
+    "gcloud certificate-manager maps entries list --project example-prod --map web --unknown",
+    "gcloud certificate-manager dns-authorizations delete list --project example-dev",
   ),
 
   // Only these command paths are lookups, even when the operation ID is supplied by a loop.
@@ -206,6 +236,37 @@ export default [
     "gcloud compute instances delete worker --delete-disks all --project example-prod --zone us-central1-a",
   ),
   { command: "gcloud container node-pools delete workers --cluster main --region us-central1", runtime: "prod", expect: "deny" },
+
+  // Only a quoted local ID or an enforced account owner is safe to resolve.
+  ...allow(
+    `(set -euo pipefail; gcloud iam service-accounts create "$NAME" ${pilot} --display-name="Pilot $SUFFIX" > "$TMP/id"; gcloud iam roles create "$ROLE" ${pilot} --title "Test role" --permissions=iam.serviceAccounts.signBlob --stage=GA)`,
+    `export MEMBER="serviceAccount:$PROJECT.svc.id.goog[demo/app]"; (set -euo pipefail; [[ $ID == demo-???? && $ACCOUNT == pilot-*@example-playground.iam.gserviceaccount.com && $OTHER == test-*@example-playground.iam.gserviceaccount.com ]]; ${accountGrant}; ${accountGrant.replace("$ACCOUNT", "$OTHER")}; ${accountGrant}) &`,
+    `set -e; ${ownerCheck}; ${accountGrant}`,
+  ),
+  ...ask(
+    `gcloud iam service-accounts create $NAME ${pilot}`,
+    `gcloud iam service-accounts create "$NAME" ${pilot} --flags-file=options.yaml`,
+    `gcloud iam roles create "$ROLE" ${pilot} --project=example-prod`,
+    `gcloud iam roles create "$ROLE" --project=example-control`,
+    `gcloud iam service-accounts create "$NAME" --project=example-prod`,
+    `gcloud iam service-accounts create "$NAME"`,
+    accountGrant,
+    `${ownerCheck}; ${accountGrant}`,
+    `set -e; ! ${ownerCheck}; ${accountGrant}`,
+    `set -e; ${ownerCheck} || true; ${accountGrant}`,
+    `set -e; ${ownerCheck.replace(" ]]", " || $ID == fallback ]]")}; ${accountGrant}`,
+    `(set -e; ${ownerCheck}; ${accountGrant}) || true`,
+    `set -e; ${ownerCheck}; ACCOUNT=app@example-prod.iam.gserviceaccount.com; ${accountGrant}`,
+    `set -e; ${ownerCheck}; ${accountGrant.replace('"$ACCOUNT"', "$ACCOUNT")}`,
+    `set -e; ${ownerCheck}; ${accountGrant.replace("$ACCOUNT", "$OTHER")}`,
+    `set -e; ${ownerCheck.replace("playground", "prod")}; ${accountGrant}`,
+    `set -e; ${ownerCheck}; ${accountGrant} --flags-file=options.yaml`,
+    `set -e; ${ownerCheck}; ${accountGrant}; gcloud iam service-accounts delete "$ACCOUNT" ${pilot}`,
+  ),
+  ...deny(
+    `gcloud iam roles create "$ROLE" --organization=12345678`,
+    `set -e; ${ownerCheck}; ${accountGrant}; gcloud projects delete example-dev`,
+  ),
 
   // --project supplies a default, not permission to ignore an explicitly addressed resource.
   ...ask(

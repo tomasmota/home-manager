@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { strongest, type Command, type Finding, type ReviewScope, type Runtime } from "./policy.ts";
+import { restrictToLookup, strongest, type Command, type Finding, type ReviewScope, type Runtime } from "./policy.ts";
 import { interpreter, shellScript, unwrap } from "./wrappers.ts";
 
 // mvdan/sh typed JSON tags only interface fields. Empty fields are omitted.
@@ -14,6 +14,7 @@ type Part = Word & {
 };
 type Assign = { Name?: Lit; Value?: Word; Append?: boolean; Naked?: boolean; Array?: unknown; Index?: unknown };
 type Branch = { Cond?: Stmt[]; Then?: Stmt[]; Else?: Branch };
+type Test = Word & { Type: string; Op?: string; X?: Test; Y?: Test };
 type Node =
   | { Type: "CallExpr"; Args?: Word[]; Assigns?: Assign[] }
   | { Type: "DeclClause"; Variant: Lit; Args?: Assign[]; Assigns?: Assign[] }
@@ -25,8 +26,9 @@ type Node =
   | { Type: "CaseClause"; Word: Word; Items?: { Patterns?: Word[]; Stmts?: Stmt[] }[] }
   | { Type: "WhileClause"; Cond?: Stmt[]; Do?: Stmt[] }
   | { Type: "ForClause"; Loop: { Name?: Lit; Items?: Word[] }; Do?: Stmt[] }
-  | { Type: "ArithmCmd" | "TestClause" | "LetClause" };
-type Stmt = { Cmd?: Node; Background?: boolean; Redirs?: { Op: string; N?: Lit; Word: Word; Hdoc?: Word }[] };
+  | { Type: "TestClause"; X: Test }
+  | { Type: "ArithmCmd" | "LetClause" };
+type Stmt = { Cmd?: Node; Background?: boolean; Negated?: boolean; Redirs?: { Op: string; N?: Lit; Word: Word; Hdoc?: Word }[] };
 
 const adjacent = fileURLToPath(new URL("../shfmt", import.meta.url));
 const shfmt = adjacent.startsWith("/nix/store/") || existsSync(adjacent) ? adjacent : "shfmt";
@@ -57,10 +59,14 @@ function possibleInfra(text: string) {
 
 // No finding can mean either a classified read or a command outside the
 // guard's remit. Only the former and known inert helpers can share a review.
-const classified = /^(?:kubectl|k|ks|kn|knettool|helmfile|helm|flux|argocd|gcloud|gsutil|curl|bq|terraform|tofu|terragrunt|tfi|tfp|tfpt|tfs|tfv|tfa|tfat|tfd|tfu)$/;
+export const classified = /^(?:kubectl|k|ks|kn|knettool|helmfile|helm|flux|argocd|gcloud|gsutil|curl|bq|terraform|tofu|terragrunt|tfi|tfp|tfpt|tfs|tfv|tfa|tfat|tfd|tfu)$/;
 const helpers = /^(?::|true|false|echo|pwd|test|\[|set|shift|wait|break|continue|return|exit|cd|pushd|popd|sleep|cat|wc|head|tail|grep|egrep|fgrep|cut|tr)$/;
 
 function understood({ tool, args, stdin }: Command): boolean {
+  // Even an otherwise recognized read must not hide options or extra effects
+  // from review of another command in the same batch.
+  if ((tool === "gcloud" || tool === "gsutil") &&
+      args.some(arg => /^--(?:flags-file|command|command-file|output-file)(?:=|$)/.test(arg))) return false;
   if (classified.test(tool) || helpers.test(tool)) return true;
   if (tool === "printf") return !args[0]?.startsWith("-v") && !args[0]?.includes("%n");
   if (tool === "jq") return !args.some(arg => /\bsystem\s*\(|^(?:-\w*f|--from-file)/.test(arg));
@@ -68,6 +74,22 @@ function understood({ tool, args, stdin }: Command): boolean {
   // Inline code is visited by guard.ts; a filename or preload is not.
   return interpreter(tool, args, stdin)?.code !== undefined &&
     (!args.length || /^(?:-|-[cep]|-pe|--(?:eval|print)(?:=.*)?)$/.test(args[0]));
+}
+
+// Allow the reviewer to assess visible inventory filters, not external scripts,
+// subprocesses or output files. This must not expand routine write approvals.
+function lookupFilter({ tool, args }: Command): boolean {
+  if (tool === "command") return args.length === 2 && /^-[vV]$/.test(args[0]);
+  if (tool === "jobs") return args.length === 1 && args[0] === "-p";
+  if (tool === "sed") return args.length === 2 && args[0] === "-n" && /^\d+(?:,\d+)?p$/.test(args[1]);
+  if (tool !== "awk") return false;
+  let i = 0;
+  while (args[i] === "-v" && /^[a-zA-Z_]\w*=/.test(args[i + 1])) i += 2;
+  if (i !== args.length - 1) return false;
+  const program = args[i];
+  if (/^-|@|>|\\\r?\n|\b(?:system|getline)\b/.test(program)) return false;
+  const print = program.search(/\bprintf?\b/);
+  return print < 0 || !program.includes("|", print);
 }
 
 type Scope = Pick<Command, "cwd" | "env" | "runtime" | "unsetVars" | "clearEnv"> & {
@@ -147,6 +169,76 @@ function ansi(text: string): string {
   });
 }
 
+function solePart(word?: Word): Part | undefined {
+  return word?.Parts?.length === 1 ? word.Parts[0] : undefined;
+}
+
+function literal(word?: Word): string | undefined {
+  const part = solePart(word);
+  return part?.Type === "Lit" ? part.Value : undefined;
+}
+
+function scalarName(part?: Part): string | undefined {
+  if (part?.Type !== "ParamExp" || part.Exp || part.Index || part.Slice || part.Repl || part.Excl || part.Length) return;
+  const name = part.Param?.Value;
+  if (name && /^[a-zA-Z]\w*$/.test(name)) return name;
+}
+
+function simpleArgument(word: Word): boolean {
+  // No word splitting, globbing, assignments or command substitutions.
+  for (const part of word.Parts ?? []) {
+    if (part.Type === "Lit" && !/[\[*?{]/.test(part.Value ?? "")) continue;
+    if (part.Type === "SglQuoted") continue;
+    if (part.Type !== "DblQuoted" || part.Dollar || !part.Parts?.every(p => p.Type === "Lit" || scalarName(p))) return false;
+  }
+  return true;
+}
+
+// Only a top-level fail-fast list (or a directly launched subshell) can
+// establish these facts. In a conditional, Bash may silently ignore set -e.
+// Bind evidence to individual argument nodes, never to a later shell call.
+function checkedPatterns(body: Stmt[]): Map<Word, string> | undefined {
+  let i = 0;
+  let group = body[i];
+  while (group?.Cmd?.Type === "DeclClause" && group.Cmd.Variant.Value === "export") group = body[++i];
+  if (group?.Cmd?.Type === "Subshell" && !group.Negated && !group.Redirs) {
+    body = group.Cmd.Stmts ?? [];
+    i = 0;
+  }
+  const setup = body[i++], test = body[i++];
+  if (setup?.Cmd?.Type !== "CallExpr" || setup.Cmd.Assigns || setup.Negated || setup.Background || setup.Redirs ||
+      test?.Cmd?.Type !== "TestClause" || test.Negated || test.Background || test.Redirs) return;
+  const args = setup.Cmd.Args;
+  if (!args || literal(args[0]) !== "set" || !/^-(?:eu?|ue)(?:o pipefail)?$/.test(args.slice(1).map(literal).join(" "))) return;
+
+  const patterns = new Map<string, string>();
+  function collect(expr: Test): boolean {
+    if (expr.Type !== "BinaryTest" || !expr.X || !expr.Y) return false;
+    if (expr.Op === "&&") return collect(expr.X) && collect(expr.Y);
+    if (expr.Op !== "==" || expr.X.Type !== "Word" || expr.Y.Type !== "Word") return false;
+    const left = solePart(expr.X);
+    const name = scalarName(left?.Type === "DblQuoted" && !left.Dollar ? solePart(left) : left);
+    const pattern = literal(expr.Y);
+    if (!name || !pattern) return false;
+    patterns.set(name, pattern);
+    return true;
+  }
+  if (!collect(test.Cmd.X)) return;
+  const checked = new Map<Word, string>();
+  for (; i < body.length; i++) {
+    const { Cmd: call, Redirs } = body[i];
+    if (call?.Type !== "CallExpr" || call.Assigns || Redirs || !call.Args ||
+        literal(call.Args[0]) !== "gcloud" || !call.Args.every(simpleArgument)) break;
+    for (const arg of call.Args) {
+      const part = solePart(arg);
+      const name = part?.Type === "DblQuoted" && scalarName(solePart(part));
+      const pattern = name && patterns.get(name);
+      if (pattern) checked.set(arg, pattern);
+    }
+  }
+  return checked;
+}
+
 export function walkShell(
   source: string | string[],
   cwd: string,
@@ -160,16 +252,17 @@ export function walkShell(
   const limit = Symbol();
   const parsed = new Map<string, Stmt[]>();
   let directCall: Node | undefined;
+  let checked: Map<Word, string> | undefined;
 
   // Bound aggregate expansion too: small functions can repeatedly double "$@".
   function charge(value: string) {
     if ((remaining -= value.length + 1) < 0) throw limit;
   }
 
-  function uncertain(reason: string, text?: string) {
+  function uncertain(rule: Finding["rule"], reason: string, text?: string) {
     if (scope) scope.eligible = false;
     if (possibleInfra(text ?? "") || (typeof source === "string" ? possibleInfra(source) : source.some(possibleInfra))) {
-      finding = strongest(finding, { level: "ask", reason });
+      finding = strongest(finding, { level: "ask", rule, reason });
     }
   }
 
@@ -180,12 +273,13 @@ export function walkShell(
       if (parsed.size >= 24) throw limit;
       body = parse(input);
       if (!body) {
-        uncertain("Cannot parse a possible infrastructure command safely", input);
+        uncertain("shell-parse", "Cannot parse a possible infrastructure command safely", input);
         body = [];
       }
       parsed.set(input, body);
     }
     if (depth === 0 && body.length === 1 && !body[0].Redirs?.length) directCall = body[0].Cmd;
+    if (depth === 0 && input.includes("[[") && input.includes("gcloud")) checked = checkedPatterns(body);
     list(body, s, stdin);
   }
 
@@ -307,7 +401,7 @@ export function walkShell(
     Object.assign(s, call, { params: s.params, locals: s.locals });
   }
 
-  function run(argv: string[], s: Scope, stdin?: string, direct = false): string | undefined {
+  function run(argv: string[], s: Scope, stdin?: string, direct = false, raw?: Word[]): string | undefined {
     const { cmd, wrapped, external, split, batch } = unwrap(argv, {
       cwd: s.cwd, runtime: s.runtime, env: s.env, unsetVars: s.unsetVars, clearEnv: s.clearEnv, stdin,
     });
@@ -323,6 +417,15 @@ export function walkShell(
       else unset(s, names);
       return;
     }
+    if (tool === "gcloud" && args[0] === "iam" && !wrapped && raw?.length === argv.length && args.includes(dynamic) && raw.every(simpleArgument)) {
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] !== dynamic) continue;
+        const arg = raw[i + 1], part = solePart(arg);
+        if (part?.Type === "DblQuoted" && scalarName(solePart(part))) {
+          (cmd.quotedArgs ??= new Map()).set(i, checked?.get(arg) ?? "*");
+        }
+      }
+    }
     // Model repeated deletes as TYPE NAME NAME, even if xargs supplies all
     // operands. The cluster classifier still decides verb, dry-run and target.
     const repeated = s.batch || batch;
@@ -337,11 +440,16 @@ export function walkShell(
     if (repeated && (tool === "kubectl" || tool === "k") && args.includes("delete")) args.push(dynamic, dynamic, dynamic);
     finding = strongest(finding, visit(cmd, direct && !wrapped && argv[0] === tool));
     if (finding?.level === "deny") return;
-    if (tool.includes("$")) uncertain("Cannot resolve a possible infrastructure executable", argv.join(" "));
+    if (tool.includes("$")) uncertain("shell-executable", "Cannot resolve a possible infrastructure executable", argv.join(" "));
     const nested = split === undefined ? shellScript(cmd) : { mode: "shell", source: split, stdin: cmd.stdin, params: undefined };
-    if (scope && scope.eligible !== false && (nested
-      ? args.some(arg => /^(?:--(?:rcfile|init-file)(?:=|$)|(?:-o)?(?:Proxy|Local)Command[ =])/.test(arg))
-      : !understood(cmd))) scope.eligible = false;
+    if (scope && scope.eligible !== false) {
+      if (nested) {
+        if (args.some(arg => /^(?:--(?:rcfile|init-file)(?:=|$)|(?:-o)?(?:Proxy|Local)Command[ =])/.test(arg))) scope.eligible = false;
+      } else if (!understood(cmd)) {
+        if (lookupFilter(cmd)) restrictToLookup(scope);
+        else scope.eligible = false;
+      }
+    }
     if (nested) {
       let child = s;
       if (nested.mode === "remote") {
@@ -384,7 +492,7 @@ export function walkShell(
         const direct = node === directCall && !node.Assigns?.length && node.Args.every(arg =>
           arg.Parts?.every(part => part.Type === "Lit" || part.Type === "SglQuoted" ||
             (part.Type === "DblQuoted" && part.Parts?.every(p => p.Type === "Lit"))));
-        const output = run(argv, call, stdin, direct);
+        const output = run(argv, call, stdin, direct, node.Args);
         if (call !== s) {
           s.cwd = call.cwd;
           s.previous = call.previous;
@@ -496,10 +604,10 @@ export function walkShell(
   } catch (error) {
     if (error === unavailable) {
       if (scope) scope.eligible = false;
-      finding = strongest(finding, { level: "ask", reason: "Shell parser unavailable; cannot rule out infrastructure changes" });
+      finding = strongest(finding, { level: "ask", rule: "shell-parser-unavailable", reason: "Shell parser unavailable; cannot rule out infrastructure changes" });
     } else {
       if (error !== limit && !(error instanceof RangeError)) throw error;
-      uncertain("Possible infrastructure command exceeds shell analysis limits");
+      uncertain("shell-limit", "Possible infrastructure command exceeds shell analysis limits");
     }
   }
   return finding;
