@@ -58,15 +58,22 @@
 	border: 1.5px solid currentColor;
 	border-radius: 50%;
 }
-.wl-phase[data-category="indeterminate"]::before {
-	border: 0;
-	background: var(--accent);
-	clip-path: path(evenodd, "M0 0H14V14H0Z M7 1.5A5.5 5.5 0 0 1 7 12.5Z");
+/* Tern scales the badge with the UI font, but not fixed path() coordinates. */
+.wl-phase[data-category="indeterminate"] { position: relative; color: var(--accent); }
+.wl-phase[data-category="indeterminate"]::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	border-radius: 50%;
+	background: currentColor;
+	clip-path: inset(0 50% 0 0);
 }
 .wl-phase[data-category="done"]::before {
 	border: 0;
 	background: var(--ok-ink);
-	clip-path: path(evenodd, "M0 0H14V14H0Z M2.5 7L4 5.5L6 7.5L10.5 3L12 4.5L6 10.5Z");
+	clip-path: polygon(evenodd,
+		0 0, 100% 0, 100% 100%, 0 100%, 0 0,
+		18% 50%, 29% 39%, 43% 54%, 75% 21%, 86% 32%, 43% 75%, 18% 50%);
 }
 .wl-phase[data-category="unknown"]::before {
 	content: "?";
