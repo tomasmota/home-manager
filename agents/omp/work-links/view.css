@@ -22,10 +22,10 @@
 .wl-summary { flex: 1; }
 .wl-pair { gap: 10px; }
 /* Let the project name elide in the middle before a status loses its meaning. */
-.wl-summary .wl-pair:has(.wl-ticket) { flex-shrink: 0; max-width: 190px; }
+.wl-summary .wl-pair:has(.wl-ticket) { flex-shrink: 0; max-width: 190px; gap: 6px; }
 .wl-summary .wl-pair + .wl-pair {
-	padding-left: 16px;
-	margin-left: 16px;
+	padding-left: 8px;
+	margin-left: 8px;
 	border-left: 1px solid var(--l3);
 }
 .wl .wl-action, .wl .wl-link {
@@ -48,17 +48,31 @@
 .wl .wl-link { flex-shrink: 1; overflow: hidden; text-overflow: ellipsis; -stencil-ellipsis-at: middle; }
 .wl button.wl-link:hover { color: var(--t1); text-decoration: underline; }
 .wl button:focus-visible { box-shadow: 0 0 0 2px var(--accent-ring); }
-.wl .wl-ticket { position: relative; padding-left: 19px; flex-shrink: 0; }
-.wl-ticket::before {
+.wl-phase { flex: none; width: 14px; height: 14px; color: var(--t2); }
+.wl-phase::before {
 	content: "";
-	position: absolute;
-	width: 9px;
-	height: 9px;
-	left: 2px;
-	top: 4.5px;
-	border-radius: 1.5px;
-	transform: rotate(45deg);
+	display: block;
+	box-sizing: border-box;
+	width: 100%;
+	height: 100%;
+	border: 1.5px solid currentColor;
+	border-radius: 50%;
+}
+.wl-phase[data-category="indeterminate"]::before {
+	border: 0;
 	background: var(--accent);
+	clip-path: path(evenodd, "M0 0H14V14H0Z M7 1.5A5.5 5.5 0 0 1 7 12.5Z");
+}
+.wl-phase[data-category="done"]::before {
+	border: 0;
+	background: var(--ok-ink);
+	clip-path: path(evenodd, "M0 0H14V14H0Z M2.5 7L4 5.5L6 7.5L10.5 3L12 4.5L6 10.5Z");
+}
+.wl-phase[data-category="unknown"]::before {
+	content: "?";
+	border: 1px dashed currentColor;
+	text-align: center;
+	font: 600 10px/12px var(--sans);
 }
 .wl-state, .wl-title {
 	min-width: 0;
@@ -151,7 +165,7 @@
 @container work-links (width < 690px) {
 	.wl-summary .wl-pair:nth-child(3), .wl-after-3 { display: none; }
 	.wl-after-2 { display: block; }
-	.wl-summary .wl-pair + .wl-pair { margin-left: 10px; padding-left: 10px; }
+	.wl-summary .wl-pair + .wl-pair { margin-left: 6px; padding-left: 6px; }
 }
 @container work-links (width < 620px) {
 	.wl-line { flex-wrap: wrap; gap: 3px 8px; }

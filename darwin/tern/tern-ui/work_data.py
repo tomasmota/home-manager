@@ -342,6 +342,9 @@ def read_ticket(ticket: Row) -> Row:
         issue["status"] = _text(status.get("name") if isinstance(status, dict) else status, 64)
         if not issue["title"] or not issue["status"]:
             raise ReadError("Incomplete Jira issue response")
+        category = _mapping(_mapping(status).get("statusCategory")).get("key")
+        if category in ("new", "indeterminate", "done"):
+            issue["statusCategory"] = category
         if comment := _recent_comment(client, site, key):
             issue["comment"] = comment
     except ReadError as exc:

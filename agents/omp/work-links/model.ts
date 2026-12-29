@@ -1,6 +1,12 @@
 export type Ticket = { key: string; url?: string };
 export type Pins = { ticket?: Ticket; mrs: string[] };
-export type Issue = Ticket & { title?: string; status?: string; comment?: string; error?: string };
+export type Issue = Ticket & {
+  title?: string;
+  status?: string;
+  statusCategory?: "new" | "indeterminate" | "done";
+  comment?: string;
+  error?: string;
+};
 export type Merge = {
   url: string;
   title?: string;

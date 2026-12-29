@@ -141,6 +141,17 @@ class JiraCases(unittest.TestCase):
         self.assertEqual(comments["arguments"]["cloudId"], "site-id")
         self.assertEqual(comments["arguments"]["orderBy"], "-created")
 
+    def test_status_category_is_independent_of_the_workflow_label(self):
+        ticket = {**TICKET, "url": "https://demo.atlassian.net/browse/EX-12"}
+        for category in ("new", "indeterminate", "done", "other", None):
+            with self.subTest(category=category), patch.object(work, "Atlassian") as client:
+                status = {"name": "Reviewed", "statusCategory": {"key": category}}
+                client.return_value.call.side_effect = [
+                    {"fields": {"summary": "Ship the change", "status": status}}, {"comments": []}]
+                issue = work.read_ticket(ticket)
+                self.assertEqual(issue["status"], "Reviewed")
+                self.assertEqual(issue.get("statusCategory"), None if category == "other" else category)
+
     def test_ambiguous_site_requests_url_without_guessing(self):
         with patch.object(work, "Atlassian") as client:
             client.return_value.call.return_value = [{"url": "https://one.atlassian.net"},

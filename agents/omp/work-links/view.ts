@@ -73,19 +73,22 @@ function button(text: string, action: Action, act: Act, title: string, busy = fa
   });
 }
 
-function summary(entry: Item): JSXNode {
+function summary(entry: Item, mode: "compact" | "detail"): JSXNode {
   const { name, url, source, status } = entry;
   const ticket = "key" in source;
-  return group("wl-pair", [
-    link(ticket ? "ticket" : "mr", name, url),
-    label(`wl-state wl-${status.tone}${ticket ? "" : " wl-dot"}`, status.label, status.label),
-  ], url?.href ?? name);
+  const state = ticket && mode === "compact"
+    ? jsx("el", {
+      tag: "span", class: "wl-phase", title: status.label, aria: status.label,
+      attrs: { role: "img", "data-category": source.statusCategory ?? "unknown" },
+    })
+    : label(`wl-state wl-${status.tone}${ticket ? "" : " wl-dot"}`, status.label, status.label);
+  return group("wl-pair", [link(ticket ? "ticket" : "mr", name, url), state], url?.href ?? name);
 }
 
 // The composer can be narrower than the pane. Container queries select both
 // the visible references and their exact overflow count at that width.
 function compact(items: Item[]): JSXNode {
-  const children = items.slice(0, 3).map(summary);
+  const children = items.slice(0, 3).map(entry => summary(entry, "compact"));
   for (let n = 1; n <= 3 && n < items.length; n++) {
     const hidden = items.length - n;
     children.push(label(`wl-count wl-after-${n}`, `+${hidden}`, `${hidden} more merge request${hidden === 1 ? "" : "s"}`));
@@ -98,7 +101,7 @@ function detail(entry: Item, act: Act): JSXNode {
   const title = plain(source.title);
   const remove: Action = "key" in source ? { type: "unpin-ticket" } : { type: "unpin-mr", url: source.url };
   const children = [group("wl-line", [
-    summary(entry),
+    summary(entry, "detail"),
     title && label("wl-title", title, title),
     button("×", remove, act, `Unpin ${name} from this conversation`),
   ])];
