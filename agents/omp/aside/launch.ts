@@ -6,6 +6,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { Idea } from "./model.ts";
+import { redactIdea } from "./sources.ts";
 
 const run = promisify(execFile);
 
@@ -13,14 +14,16 @@ export function takeIdea(sessionId: string): Idea | undefined {
   const file = process.env.OMP_ASIDE_DRAFT;
   if (!file || !isAbsolute(file) || basename(file) !== `aside-${sessionId}.json`) return;
   try {
-    const { id, title, why, body } = JSON.parse(readFileSync(file, "utf8"));
+    const item = JSON.parse(readFileSync(file, "utf8"));
+    const { id, title, why, body } = item;
     if (!Number.isSafeInteger(id) || typeof title !== "string" || typeof why !== "string" || typeof body !== "string") {
       throw new Error("Invalid Aside draft");
     }
+    const draft = redactIdea(item);
     // Only the reader that removes the file can return the draft, even if two readers raced.
     unlinkSync(file);
     delete process.env.OMP_ASIDE_DRAFT;
-    return { id, title, why, body };
+    return draft;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw new Error("Could not read the private Aside draft.");
@@ -47,8 +50,7 @@ export async function openIdea(idea: Idea, cwd: string): Promise<void> {
   const directory = mkdtempSync(join(tmpdir(), "omp-aside-"));
   const file = join(directory, `aside-${sessionId}.json`);
   try {
-    const { id, title, why, body } = idea;
-    writeFileSync(file, JSON.stringify({ id, title, why, body }), { mode: 0o600, flag: "wx" });
+    writeFileSync(file, JSON.stringify(redactIdea(idea)), { mode: 0o600, flag: "wx" });
     // Tern supplies a fresh login environment. Load the interactive rc and direnv just as
     // for a manually opened pane. A new --session-id bypasses omp's auto-resume.
     const command = [shell, "-i", "-c", 'exec "$@"', "omp-aside", "direnv", "exec", cwd,

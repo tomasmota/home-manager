@@ -106,6 +106,28 @@ const cases = [
   [`fixture='${drop}'; export EXAMPLE="${remove}"`, "allow"],
   [`script='${remove}'; sh -c "$script"`, "deny"],
 
+  // Quoted command arrays preserve argument boundaries and capture values at assignment.
+  ['ctx=playground; k=(kubectl --context="$ctx" --request-timeout=12s); ctx=prod; "${k[@]}" apply -f app.yaml', "allow"],
+  ['for c in control prod; do (k=(kubectl --context "$c"); ready=$("${k[@]}" get --raw=/readyz); "${k[@]}" logs api); done', "allow"],
+  ['k=(kubectl --context=prod); files=(); for f in a b; do files+=(-f "$dir/$f"); done; "${k[@]}" apply --dry-run=server "${files[@]}"', "allow"],
+  ['k=(kubectl --context=playground); (k=(kubectl --context=prod); "${k[@]}" get ns); "${k[@]}" rollout restart deploy/web', "allow"],
+  ['g=(gcloud --project=example-playground); "${g[@]}" compute instances start api', "allow"],
+  ['k=(kubectl --context=prod); "${k[@]}" -n web apply -f app.yaml', "ask"],
+  ['k=(kubectl --context=control); "${k[@]}" get ns; "${k[@]}" delete namespace web', "deny"],
+  ['k=(kubectl --context=playground); k+=(--context=prod); "${k[@]}" delete pvc data', "deny"],
+  ['k=(kubectl --context=prod); flags=(--dry-run=none); "${k[@]}" delete namespace web --dry-run=server "${flags[@]}"', "deny"],
+  ['k=(kubectl --context=playground); "${k[@]}" delete pods --all', "ask", "allow"],
+  ['k=(kubectl --context=playground); "${k[@]}" get ns; gcloud projects delete example-dev', "deny"],
+  ['g=(gcloud --project=example-prod); "${g[@]}" container clusters get-credentials main --region=us-central1', "deny"],
+  [`k=(kubectl --context="$(${remove})"); echo ok`, "deny"],
+  ...["k[1]=--context=prod", "unset 'k[1]'", "read -a k", "read 'k[1]'", "mapfile k", "printf -v 'k[1]' -- --context=prod",
+    "if test -f flag; then k=(kubectl --context=prod); fi"].map(change =>
+    [`k=(kubectl --context=playground); ${change}; "\${k[@]}" apply -f app.yaml`, "ask"]),
+  ['k=(kubectl --context=playground); "${k[@]//playground/prod}" apply -f app.yaml', "ask"],
+  ['k=(kubectl --context=playground); ${k[@]} apply -f app.yaml', "ask"],
+  ['declare -A k=(kubectl --context=playground); "${k[@]}" apply -f app.yaml', "ask"],
+  ['k=(kubectl --context="$ctx"); "${k[@]}" apply -f app.yaml', "ask"],
+
   // Groups, conditionals, loops and invoked functions.
   [`(${inspect} && ${remove})`, "deny"],
   [`(${restart}) >restart.log`, "ask"],
@@ -171,6 +193,14 @@ const cases = [
   [`"/usr/local/bin/kubectl" --context 'prod' delete namespace preview`, "deny"],
   [`kubectl --context="prod" rollout restart 'deployment/web'`, "ask"],
   [`kubectl --context 'dev' apply -f 'prod sample.yaml'`, "allow"],
+
+  // An unresolved interpreter makes the guard look for hints across the script.
+  [`py=$(uv run --no-project python -c 'import sys; print(sys.executable)')
+    "$py" -I -B install.py < app.tar
+    tar -tf app.tar`, "allow"],
+  ['tar -tf app.tar; "$tf" apply', "ask"],
+  ['tar -tf app.tar; "${tool:-tfa}"', "ask"],
+  [`"$py" install.py; tar -tf app.tar; ${remove}`, "deny"],
 
   // Incomplete analysis is a review, not permission to run a restricted script.
   [`${"#".repeat(300_000)}\n${remove}`, "ask"],

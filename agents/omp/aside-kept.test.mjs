@@ -40,6 +40,27 @@ test("only the selected idea is written, in a private directory and file", t => 
   assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), idea);
 });
 
+test("old keeps are redacted in memory and new keeps on disk without losing the outline", t => {
+  const root = directory(t);
+  const store = keptStore(root);
+  const headings = "### 1. Auth: missing validation\n2. Validate Bearer tokens on upgrade\n* Password: still using a short hash";
+  const item = {
+    ...idea, title: "Bearer private-marker", why: "--password private-marker",
+    body: `${headings}\n### 3. Check token=private-marker\n- Password: private-marker\napi_key: |\n  private-marker\n  private-marker\nNext question`,
+  };
+  store.save(item);
+  const path = join(root, readdirSync(root)[0]);
+  const saved = JSON.parse(readFileSync(path, "utf8"));
+  assert.doesNotMatch(JSON.stringify(saved), /private-marker/);
+  assert.ok(saved.body.startsWith(`${headings}\n### 3. [redacted]\n- [redacted]\n`));
+  assert.ok(saved.body.endsWith("\nNext question"));
+
+  const legacy = JSON.stringify(item);
+  writeFileSync(path, legacy);
+  assert.deepEqual(store.list(), [saved]);
+  assert.equal(readFileSync(path, "utf8"), legacy);
+});
+
 test("invalid identities cannot access paths or masquerade as another keep", t => {
   const root = directory(t);
   const store = keptStore(root);

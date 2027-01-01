@@ -10,9 +10,12 @@ type Lit = { Value: string };
 type Word = { Parts?: Part[] };
 type Part = Word & {
   Type: string; Value?: string; Dollar?: unknown; Stmts?: Stmt[]; Param?: Lit;
-  Exp?: { Op: string; Word?: Word }; Index?: unknown; Repl?: unknown; Slice?: unknown; Excl?: boolean; Length?: boolean;
+  Exp?: { Op: string; Word?: Word }; Index?: Word; Repl?: unknown; Slice?: unknown; Excl?: boolean; Length?: boolean;
 };
-type Assign = { Name?: Lit; Value?: Word; Append?: boolean; Naked?: boolean; Array?: unknown; Index?: unknown };
+type Assign = {
+  Name?: Lit; Value?: Word; Append?: boolean; Naked?: boolean; Index?: unknown;
+  Array?: { Elems?: { Index?: unknown; Value?: Word }[] };
+};
 type Branch = { Cond?: Stmt[]; Then?: Stmt[]; Else?: Branch };
 type Test = Word & { Type: string; Op?: string; X?: Test; Y?: Test };
 type Node =
@@ -52,7 +55,8 @@ function parse(input: string): Stmt[] | undefined {
 }
 
 // A hint for incomplete analysis, not a policy decision about parsed text.
-const hint = /\b(?:kubectl|k|ks|kn|knettool|helm(?:file)?|flux|argocd|gcloud|gsutil|bq|googleapis\.com|tofu|terraform|terragrunt|tf\w*|KUBECONFIG|CLOUDSDK_\w+)\b|--(?:kube-)?(?:context|project|configuration)\b/;
+// Keep "$tf" and longer names like tfa, but not the archive flag in `tar -tf`.
+const hint = /\b(?:kubectl|k|ks|kn|knettool|helm(?:file)?|flux|argocd|gcloud|gsutil|bq|googleapis\.com|tofu|terraform|terragrunt|tf\w+|(?<!-)tf|KUBECONFIG|CLOUDSDK_\w+)\b|--(?:kube-)?(?:context|project|configuration)\b/;
 function possibleInfra(text: string) {
   return hint.test(text) || (/[\\'"`]/.test(text) && hint.test(text.replace(/\\\r?\n|[\\'"`]/g, "")));
 }
@@ -92,8 +96,10 @@ function lookupFilter({ tool, args }: Command): boolean {
   return print < 0 || !program.includes("|", print);
 }
 
+// Arrays are snapshots: forks share them until an assignment replaces the value.
+type Value = string | readonly string[];
 type Scope = Pick<Command, "cwd" | "env" | "runtime" | "unsetVars" | "clearEnv"> & {
-  vars: Map<string, string>; funcs: Map<string, Stmt>; params: string[]; dirs: string[];
+  vars: Map<string, Value>; funcs: Map<string, Stmt>; params: string[]; dirs: string[];
   previous?: string; locals?: Set<string>; batch?: boolean;
 };
 
@@ -111,7 +117,8 @@ function lookup(s: Scope, name: string): string {
   if (name === "PWD") return s.cwd;
   if (name === "OLDPWD") return s.previous ?? dynamic;
   if (/^\d+$/.test(name)) return s.params[Number(name)] ?? dynamic;
-  if (s.vars.has(name)) return s.vars.get(name)!;
+  const value = s.vars.get(name);
+  if (value !== undefined) return typeof value === "string" ? value : dynamic;
   if (Object.hasOwn(s.env, name)) return s.env[name] ?? dynamic;
   if (!s.clearEnv && !s.unsetVars?.includes(name) && /^(?:HOME|KUBECONFIG|KUBE_CONTEXT|HELM_KUBECONTEXT|TF_WORKSPACE|CLOUDSDK_(?:CORE_PROJECT|ACTIVE_CONFIG_NAME|CONFIG)|GOOGLE_CLOUD_PROJECT|GCLOUD_PROJECT)$/.test(name)) {
     return s.runtime.env[name] ?? dynamic;
@@ -119,10 +126,10 @@ function lookup(s: Scope, name: string): string {
   return dynamic;
 }
 
-function bind(s: Scope, name: string, value: string, exported = false) {
+function bind(s: Scope, name: string, value: Value, exported = false) {
   s.vars.set(name, value);
   if (exported || Object.hasOwn(s.env, name) || (!s.clearEnv && !s.unsetVars?.includes(name) && Object.hasOwn(s.runtime.env, name))) {
-    s.env = { ...s.env, [name]: value };
+    s.env = { ...s.env, [name]: typeof value === "string" ? value : dynamic };
     if (s.unsetVars?.includes(name)) s.unsetVars = s.unsetVars.filter(key => key !== name);
   }
 }
@@ -130,6 +137,8 @@ function bind(s: Scope, name: string, value: string, exported = false) {
 function unset(s: Scope, names: string[]) {
   s.env = { ...s.env };
   for (const name of names) {
+    const index = name.indexOf("[");
+    if (index > 0) s.vars.delete(name.slice(0, index));
     s.vars.delete(name);
     delete s.env[name];
   }
@@ -142,7 +151,9 @@ function merge(s: Scope, other: Scope) {
   if (s.previous !== other.previous) s.previous = dynamic;
   for (const name of new Set([...s.vars.keys(), ...other.vars.keys(), ...(s.unsetVars ?? []), ...(other.unsetVars ?? [])])) {
     const exported = Object.hasOwn(s.env, name) || Object.hasOwn(other.env, name);
-    if (lookup(s, name) !== lookup(other, name) || s.env[name] !== other.env[name]) bind(s, name, dynamic, exported);
+    const a = s.vars.get(name), b = other.vars.get(name);
+    const differs = Array.isArray(a) || Array.isArray(b) ? a !== b : lookup(s, name) !== lookup(other, name);
+    if (differs || s.env[name] !== other.env[name]) bind(s, name, dynamic, exported);
   }
   for (const [name, body] of other.funcs) if (!s.funcs.has(name)) s.funcs.set(name, body);
 }
@@ -194,6 +205,59 @@ function simpleArgument(word: Word): boolean {
   return true;
 }
 
+function failFast(stmt?: Stmt): boolean {
+  if (stmt?.Cmd?.Type !== "CallExpr" || stmt.Cmd.Assigns || stmt.Negated || stmt.Background || stmt.Redirs) return false;
+  const args = stmt.Cmd.Args;
+  return !!args && literal(args[0]) === "set" && /^-(?:eu?|ue)(?:o pipefail)?$/.test(args.slice(1).map(literal).join(" "));
+}
+
+// A persistent shell can reuse an earlier temporary directory that we cannot
+// resolve. Require a subshell and a fail-fast check of the actual exported file.
+// Bind the check to one invocation, not to a variable name or the entire batch.
+function freshConfigCall(stmts: Stmt[]): Word[] | undefined {
+  const outer = failFast(stmts[0]);
+  const group = stmts[outer ? 1 : 0];
+  if (group?.Cmd?.Type !== "Subshell" || group.Negated || group.Redirs) return;
+  const body = group.Cmd.Stmts ?? [];
+  const inner = failFast(body[0]);
+  if (!outer && !inner) return;
+  let exported = false, checked = false;
+  for (let i = inner ? 1 : 0; i < body.length; i++) {
+    const { Cmd: cmd, Redirs, Negated, Background } = body[i];
+    if (Negated || Background || Redirs) return;
+    if (cmd?.Type === "DeclClause" && cmd.Variant.Value === "export" && !cmd.Assigns && cmd.Args?.length === 1) {
+      const arg = cmd.Args[0];
+      if (arg.Name?.Value !== "KUBECONFIG" || arg.Append || arg.Index || !arg.Value || !simpleArgument(arg.Value)) return;
+      exported = true;
+      checked = false;
+      continue;
+    }
+    if (exported && cmd?.Type === "TestClause" && cmd.X.Op === "!" && cmd.X.X?.Op === "-e") {
+      const path = solePart(cmd.X.X.X);
+      if (scalarName(path?.Type === "DblQuoted" && !path.Dollar ? solePart(path) : path) !== "KUBECONFIG") return;
+      checked = true;
+      continue;
+    }
+    if (cmd?.Type !== "CallExpr") return;
+    if (cmd.Assigns) {
+      if (cmd.Args || !cmd.Assigns.every(a => a.Name?.Value !== "KUBECONFIG" && !a.Index && a.Value && simpleArgument(a.Value))) return;
+      continue;
+    }
+    const args = cmd.Args;
+    if (!args) return;
+    const tool = literal(args[0]);
+    if (tool === "umask" && args.length === 2 && /^0?[0-7]{3}$/.test(literal(args[1]) ?? "")) continue;
+    if (exported && ((tool === "test" && args.length === 4) || (tool === "[" && args.length === 5 && literal(args[4]) === "]")) &&
+        literal(args[1]) === "!" && literal(args[2]) === "-e") {
+      const path = solePart(args[3]);
+      if (path?.Type !== "DblQuoted" || path.Dollar || scalarName(solePart(path)) !== "KUBECONFIG") return;
+      checked = true;
+      continue;
+    }
+    return checked && tool === "gcloud" ? args : undefined;
+  }
+}
+
 // Only a top-level fail-fast list (or a directly launched subshell) can
 // establish these facts. In a conditional, Bash may silently ignore set -e.
 // Bind evidence to individual argument nodes, never to a later shell call.
@@ -206,10 +270,7 @@ function checkedPatterns(body: Stmt[]): Map<Word, string> | undefined {
     i = 0;
   }
   const setup = body[i++], test = body[i++];
-  if (setup?.Cmd?.Type !== "CallExpr" || setup.Cmd.Assigns || setup.Negated || setup.Background || setup.Redirs ||
-      test?.Cmd?.Type !== "TestClause" || test.Negated || test.Background || test.Redirs) return;
-  const args = setup.Cmd.Args;
-  if (!args || literal(args[0]) !== "set" || !/^-(?:eu?|ue)(?:o pipefail)?$/.test(args.slice(1).map(literal).join(" "))) return;
+  if (!failFast(setup) || test?.Cmd?.Type !== "TestClause" || test.Negated || test.Background || test.Redirs) return;
 
   const patterns = new Map<string, string>();
   function collect(expr: Test): boolean {
@@ -253,6 +314,7 @@ export function walkShell(
   const parsed = new Map<string, Stmt[]>();
   let directCall: Node | undefined;
   let checked: Map<Word, string> | undefined;
+  let freshConfig: Word[] | undefined;
 
   // Bound aggregate expansion too: small functions can repeatedly double "$@".
   function charge(value: string) {
@@ -280,6 +342,7 @@ export function walkShell(
     }
     if (depth === 0 && body.length === 1 && !body[0].Redirs?.length) directCall = body[0].Cmd;
     if (depth === 0 && input.includes("[[") && input.includes("gcloud")) checked = checkedPatterns(body);
+    if (depth === 0 && input.includes("KUBECONFIG") && input.includes("get-credentials")) freshConfig = freshConfigCall(body);
     list(body, s, stdin);
   }
 
@@ -332,10 +395,17 @@ export function walkShell(
     for (const w of input ?? []) {
       const part = w.Parts?.length === 1 ? w.Parts[0] : undefined;
       const param = part?.Type === "DblQuoted" && part.Parts?.length === 1 ? part.Parts[0] : part;
-      if (param?.Type === "ParamExp" && param.Param?.Value === "@" && s.params.length) {
-        for (let i = 1; i < s.params.length; i++) {
-          charge(s.params[i]);
-          result.push(s.params[i]);
+      // Only a standalone "${name[@]}" preserves argv boundaries. Never
+      // interpret an unquoted, sliced, indirect or transformed expansion.
+      const array = part?.Type === "DblQuoted" && !part.Dollar && param?.Type === "ParamExp" && param.Param &&
+        literal(param.Index) === "@" && !param.Exp && !param.Slice && !param.Repl && !param.Excl && !param.Length
+        ? s.vars.get(param.Param.Value) : undefined;
+      const positional = param?.Type === "ParamExp" && param.Param?.Value === "@" && s.params.length;
+      const values = positional ? s.params : array;
+      if (values !== undefined && typeof values !== "string") {
+        for (let i = positional ? 1 : 0; i < values.length; i++) {
+          charge(values[i]);
+          result.push(values[i]);
         }
       } else {
         const value = word(w, s);
@@ -351,15 +421,29 @@ export function walkShell(
   function assignments(items: Assign[], s: Scope, variant: string) {
     let exported = variant === "export" || variant === "inline";
     let unexport = false;
+    let indexed = true;
     for (const item of items) {
       let name = item.Name?.Value;
+      if (name && indexed && item.Array && !item.Index && !item.Array.Elems?.some(e => e.Index || !e.Value || !simpleArgument(e.Value))) {
+        if (variant === "local" || variant === "declare" || variant === "typeset") s.locals?.add(name);
+        const elements = item.Array.Elems?.map(e => word(e.Value, s)) ?? [];
+        const prior = item.Append ? s.vars.get(name) : undefined;
+        if (!item.Append) bind(s, name, elements, exported);
+        else if (prior && typeof prior !== "string") {
+          for (const arg of prior) charge(arg);
+          bind(s, name, prior.concat(elements), exported);
+        } else bind(s, name, dynamic, exported);
+        continue;
+      }
       let value = word(item.Value, s);
       if (item.Array || item.Index) {
         if (scope) scope.eligible = false;
-        substitutions(item.Array ?? item.Index, s);
+        substitutions(item.Array, s);
+        substitutions(item.Index, s);
         value = dynamic;
       }
       if (!name && /^[+-]/.test(value)) {
+        if (!/^-[arx]+$/.test(value)) indexed = false;
         if (value.startsWith("-") && value.includes("x")) exported = true;
         if ((variant === "export" && value.includes("n")) || value === "+x") unexport = true;
         continue;
@@ -417,6 +501,7 @@ export function walkShell(
       else unset(s, names);
       return;
     }
+    if (freshConfig && raw === freshConfig && !wrapped) cmd.freshKubeconfig = true;
     if (tool === "gcloud" && args[0] === "iam" && !wrapped && raw?.length === argv.length && args.includes(dynamic) && raw.every(simpleArgument)) {
       for (let i = 0; i < args.length; i++) {
         if (args[i] !== dynamic) continue;
@@ -462,8 +547,12 @@ export function walkShell(
       script(nested.source, child, nested.stdin);
     } else if (!external && (tool === "cd" || tool === "pushd" || tool === "popd")) changeDir(s, tool, args);
     else if (!external && tool === "set" && args[0] === "--") s.params = [s.params[0] ?? dynamic, ...args.slice(1)];
-    else if (!external && tool === "read") {
-      for (const name of args) if (/^[a-zA-Z_]\w*$/.test(name)) bind(s, name, dynamic);
+    else if (!external && (tool === "read" || tool === "mapfile" || tool === "readarray" || (tool === "printf" && args[0]?.startsWith("-v")))) {
+      // These builtins can replace array entries without an assignment node.
+      for (const arg of args) {
+        const name = arg.replace(/^-v/, "").split("[", 1)[0];
+        if ((tool === "read" && /^[a-zA-Z_]\w*$/.test(name)) || Array.isArray(s.vars.get(name))) bind(s, name, dynamic);
+      }
     } else if (tool === "cat" && !args.length) return cmd.stdin;
     else if (tool === "echo" && !args[0]?.startsWith("-")) return args.join(" ") + "\n";
     else if (tool === "printf" && args.length === 1 && !args[0].includes("%")) return ansi(args[0]);

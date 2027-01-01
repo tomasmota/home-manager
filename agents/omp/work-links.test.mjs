@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { setImmediate } from "node:timers/promises";
 import test from "node:test";
+ import { displayLinks } from "./work-links/model.ts";
 import { created, edit, empty, fromPrompt } from "./work-links/pins.ts";
 import { install } from "./work-links/session.ts";
 
@@ -10,6 +11,21 @@ const policy = "https://git.example.org/team/policy/-/merge_requests/63";
 const ready = { url: nodes, state: "ready", title: "Update nodes" };
 const waiting = { url: policy, state: "waiting", blockers: ["Needs 1 approval"] };
 const data = { ticket: { key: "OPS-482", url: jira, status: "In review", comment: "Reviewing" }, mrs: [ready, waiting] };
+
+test("work links keep the ticket first and put merged MRs last in pin order", () => {
+  const first = { url: "https://git.example.org/team/app/-/merge_requests/8", state: "merged" };
+  const second = { url: "https://git.example.org/team/app/-/merge_requests/3", state: "merged" };
+  const closed = { url: "https://git.example.org/team/app/-/merge_requests/5", state: "closed" };
+  const mrs = Object.freeze([first, waiting, second, closed, ready]);
+  assert.deepEqual([...displayLinks({ ticket: data.ticket, mrs })], [data.ticket, waiting, closed, ready, first, second]);
+});
+
+test("work links preserve pin order when all or no MRs are merged", () => {
+  const merged = data.mrs.map(mr => ({ ...mr, state: "merged" }));
+  for (const mrs of [merged, data.mrs]) {
+    assert.deepEqual([...displayLinks({ mrs })], mrs);
+  }
+});
 
 test("ignore ambiguous prompts, unrelated URLs, code and quoted keys; first clear ticket wins", () => {
   const blank = empty();

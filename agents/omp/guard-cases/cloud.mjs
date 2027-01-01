@@ -11,6 +11,10 @@ const nap = "gcloud container clusters update playground --project=example-playg
 const enforcement = '{"autoprovisioningRestrictionConfig":{"serviceAccountPermissionCheck":"ENABLED"}}';
 const troubleshoot = "gcloud policy-troubleshoot iam //cloudresourcemanager.googleapis.com/projects/example-prod";
 const pilot = "--project=example-playground";
+const permission = `${troubleshoot.replace("policy-troubleshoot", "policy-intelligence troubleshoot-policy")} --permission container.clusters.connect --principal-email=operator@example.invalid`;
+const fetch = `gcloud container clusters get-credentials main ${pilot} --region=us-central1 --dns-endpoint`;
+const separate = (command, path = "$dir/operator.kubeconfig") =>
+  `set -euo pipefail; (umask 077; export KUBECONFIG="${path}"; test ! -e "$KUBECONFIG"; ctx=playground; ${command})`;
 const accountGrant = `gcloud iam service-accounts add-iam-policy-binding "$ACCOUNT" ${pilot} --member="$MEMBER" --role=roles/iam.workloadIdentityUser --condition=None`;
 const ownerCheck = "[[ $ACCOUNT == pilot-*@example-playground.iam.gserviceaccount.com ]]";
 
@@ -68,6 +72,36 @@ export default [
     "gcloud certificate-manager maps entries list --project example-prod --map",
     "gcloud certificate-manager maps entries list --project example-prod --map web --unknown",
     "gcloud certificate-manager dns-authorizations delete list --project example-dev",
+  ),
+
+  // New collections don't need a reviewer for ordinary playground inventory.
+  ...allow(
+    `gcloud monitoring uptime list-configs ${pilot} --format=json`,
+    `gcloud beta compute service-attachments list ${pilot} --filter='name:update' --region=us-central1`,
+    `gcloud compute future-resources describe api ${pilot} --global`,
+    "gcloud alpha resource-manager liens list --project example-control --quiet --format=json",
+    "gcloud container clusters get-upgrade-info main --project example-prod --region us-central1",
+    'gcloud container node-pools get-upgrade-info "$pool" --project=example-control --cluster main --region=us-central1',
+    `${permission} --project example-prod --no-user-output-enabled=false --quiet`,
+    `${permission.replace("gcloud", "gcloud beta")} --project example-prod`,
+  ),
+  ...ask(
+    `gcloud compute future-resources delete list ${pilot}`,
+    `gcloud compute future-resources delete-all list ${pilot}`,
+    `gcloud compute future-resources update describe ${pilot}`,
+    `gcloud compute future-resources get-credentials list ${pilot}`,
+    `gcloud compute "$GROUP" list ${pilot}`,
+    `gcloud compute future-resources list ${pilot} --project=example-prod`,
+    `gcloud compute future-resources list ${pilot} --flags-file=extra.yaml`,
+    `gcloud compute future-resources list ${pilot} --command=other`,
+    `gcloud compute future-resources list ${pilot} --configuration=blue`,
+    "gcloud compute future-resources list --project=example-playground-prod",
+    "gcloud compute future-resources list --project=example-playground-staging",
+    "gcloud container node-pools get-upgrade-info workers --project=example-dev --flags-file=extra.yaml",
+    `${permission} --flags-file=extra.yaml`,
+    `${permission} --no-user-output-enabled=other`,
+    permission.replace("troubleshoot-policy", "change-policy"),
+    `gcloud alpha resource-manager liens delete list ${pilot}`,
   ),
 
   // Only these command paths are lookups, even when the operation ID is supplied by a loop.
@@ -313,6 +347,39 @@ export default [
     "gcloud org-policies set-policy organization.yaml --project example-dev",
     "gcloud org-policies delete-custom-constraint custom.limit --organization 123456789012",
     "gcloud access-context-manager perimeters dry-run update restricted --policy=123456789012",
+  ),
+
+  // Creating an isolated playground kubeconfig is not a switch of the active one.
+  ...allow(
+    separate(fetch),
+    separate(fetch).replace('test ! -e "$KUBECONFIG"', '[[ ! -e "$KUBECONFIG" ]]'),
+    separate(fetch.replace("gcloud", "gcloud --billing-project example-playground")),
+    `(set -e; export KUBECONFIG=/tmp/isolated; [ ! -e "$KUBECONFIG" ]; ${fetch})`,
+  ),
+  ...ask(
+    fetch,
+    `export KUBECONFIG=/tmp/shared; test ! -e "$KUBECONFIG"; ${fetch}`,
+    separate(fetch, "$HOME/.kube/config"),
+    separate(fetch, "/tmp/first:/tmp/another"),
+    separate(fetch, "$path"),
+    separate(fetch).replace("set -euo pipefail; ", ""),
+    separate(fetch).replace("! -e", "-e"),
+    separate(fetch).replace('test ! -e "$KUBECONFIG"', 'test ! -e "$OTHER"'),
+    separate(fetch).replace("ctx=playground", "export KUBECONFIG=/tmp/other"),
+    `${separate(fetch)} || true`,
+    separate(`${fetch}; ${fetch}`),
+    separate(`${fetch} --billing-project=example-control`),
+    separate(`${fetch} --flags-file=options.yaml`),
+    separate(fetch.replace(pilot, "--project=example-dev")),
+    separate(fetch.replace(pilot, '--project="$PROJECT"')),
+    separate(fetch.replace("--region=us-central1", "")),
+    separate(`${fetch}; kubectl config use-context playground`),
+  ),
+  ...deny(
+    separate(fetch.replace(pilot, "--project=example-prod")),
+    separate(fetch.replace("main", "main-control")),
+    separate(`${fetch} --project=example-prod`),
+    separate(`${fetch}; kubectl --context prod delete namespace web`),
   ),
 
   // get-credentials switches kubectl's current context, even with an explicit project.

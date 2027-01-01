@@ -1,6 +1,6 @@
 import { jsx, type JSXNode } from "@oh-my-pi/pi-tui";
 import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
-import type { Action, Issue, Merge, View } from "./model.ts";
+ import { displayLinks, type Action, type Issue, type Merge, type View } from "./model.ts";
 import css from "./view.css" with { type: "text" };
 
 installNativeStylesheet("work-links", css);
@@ -127,9 +127,8 @@ function detail(entry: Item, act: Act): JSXNode {
   return group("wl-entry", children, url?.href ?? name);
 }
 
-export function render(view: View, act: Act): JSXNode {
-  const items = view.ticket ? [item(view.ticket, view)] : [];
-  for (const mr of view.mrs) items.push(item(mr, view));
+ export function render(view: View, act: Act): JSXNode {
+   const items = Array.from(displayLinks(view), source => item(source, view));
   const partial = view.discoveryError || items.some(entry => entry.source.error);
   const warning = view.stale ? "Stale" : partial && items.some(entry => !entry.source.error) ? "Partial" : "";
   const { expanded, loading } = view;

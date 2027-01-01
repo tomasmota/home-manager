@@ -1,13 +1,26 @@
+import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@oh-my-pi/pi-coding-agent";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import type { curate } from "./curator.ts";
 import type { KeptStore } from "./kept.ts";
-import {
-  Deck, entryType, reference, titleKey, type Action, type Change, type Idea, type Kept, type Lookup,
-  type PanelView, type Source, type Status, type Widget,
-} from "./model.ts";
-import type { Panel } from "./panel.ts";
-import { schedule } from "./schedule.ts";
+import { Deck, entryType, reference, type Change, type Idea, type Kept, type Point } from "./model.ts";
+import { messageSource } from "./sources.ts";
+
+export type Widget = {
+  expanded: boolean;
+  page: "home" | "items" | "search" | "kept";
+  points: Point[];
+  group?: Point;
+  selected?: Idea;
+  reading: boolean;
+  saved: boolean;
+  undo?: string;
+  query?: string;
+  launching: boolean;
+};
+export type Act = (
+  action: "toggle" | "items" | "back" | "select" | "read" | "reference" | "ask" | "launch" | "keep" | "hide" | "undo" | "search" | "kept",
+  item?: Idea,
+) => void;
 
 interface Surface {
   visible?: { peek(): boolean };
@@ -18,224 +31,173 @@ interface Services {
   store: KeptStore;
   takeIdea(sessionId: string): Idea | undefined;
   openIdea(idea: Idea, cwd: string): Promise<void>;
-  render(widget: Widget, open: () => void): JSXNode;
-  panel(act: (action: Action) => void, closed: () => void): Panel;
-  curate: typeof curate;
+  render(widget: Widget, act: Act): JSXNode;
 }
-
 interface Session {
-  alive(caller?: ExtensionContext): boolean;
+  alive(caller: ExtensionContext): boolean;
+  active(caller: ExtensionContext): boolean;
   context(text: string): string | undefined;
   view(active: boolean): void;
-  begin(): void;
   settle(): void;
   stop(): void;
-  command(args: string): Promise<void>;
-  lookup(request: Lookup): string;
+  command(args: string): void;
+  lookup(query: string): string;
 }
 
-// A clear can change the active conversation without changing its session ID.
-// Entries from unrelated widgets don't supersede a pending pass.
-function checkpoint(branch: SessionEntry[]) {
-  return branch.findLast(e => e.type === "message" || e.type === "reset_boundary" ||
-    (e.type === "custom" && (e.customType === entryType || e.customType === "dev.tomasmota.aside")))?.id;
-}
+const widgetKey = "circle-back";
+const sideQuestion = /^\s*(?:\?|\/btw)(?:\s|$)/;
+const command = /^\s*[/!$]/;
+const isKept = (item: Idea): item is Kept => "origin" in item;
+const same = (a?: Idea, b?: Idea) => !!a && !!b && a.id === b.id &&
+  (isKept(a) ? a.origin : undefined) === (isKept(b) ? b.origin : undefined);
+const sameRow = (point: Point, target?: Idea & { lead?: Idea }) =>
+  same(point.lead ?? point, target?.lead ?? target);
+const original = ({ id, title, why, body }: Idea): Idea => ({ id, title, why, body });
 
-function showWidget(deck: Deck): boolean {
-  if (deck.enabled || deck.snapshot || deck.goal || deck.hidden.length) return true;
-  let prompts = 0;
-  for (const source of deck.sources) {
-    if (source.kind === "user") prompts++;
-    if (source.kind === "note" || (source.kind === "answer" && prompts >= 2)) return true;
+// Only the suffix after the previous tip can invalidate the local index. Tool
+// results, compaction summaries and unrelated extension entries don't change it.
+function checkpoint(branch: readonly SessionEntry[], tip?: string, previous?: string) {
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (entry.id === tip) return previous;
+    if (entry.type === "reset_boundary") return;
+    if (entry.type === "custom") {
+      if (entry.customType === entryType || entry.customType === "dev.tomasmota.aside" ||
+          entry.customType === "dev.tomasmota.overview") return entry.id;
+    } else if (messageSource(entry)) return entry.id;
   }
-  return false;
+}
+
+function home(deck: Deck): Point[] {
+  if (deck.suggestions.length) return deck.suggestions;
+  const first = deck.points.find(point => point.kind === "answer") ?? deck.points[0];
+  if (!first) return [];
+  const reason = first.kind === "answer" ? "Opening answer" : first.kind === "user" ? "Opening request" : "Earlier note";
+  return [{ ...first, reason }];
+}
+
+function selection(points: Point[], group?: Point, target?: Idea): Idea | undefined {
+  if (!target) return;
+  if (group) return same(group, target) ? group : group.items.find(item => same(item, target));
+  const point = points.find(point => sameRow(point, target));
+  return point?.lead ?? point;
 }
 
 function start(pi: ExtensionAPI, ctx: ExtensionContext, services: Services, screen: Surface): Session {
   const { sessionManager: manager, ui } = ctx;
   const origin = manager.getSessionId();
-  const initial = manager.getBranch();
-  let deck = new Deck(initial), head = checkpoint(initial);
-  let main = true, visible = screen.visible?.peek() ?? true, stopped = false, running = false;
-  let revision = 0, attempted: number | undefined, status: Status = "idle";
-  let reader: Panel | undefined, library = false, kept: Kept[] = [];
-  let opening = 0, launching = false, editing: AbortController | undefined;
-  const alive = (caller = ctx) => !stopped && main && visible && manager.getSessionId() === origin &&
+  let main = true, visible = screen.visible?.peek() ?? true, stopped = false;
+  const alive = (caller: ExtensionContext) => !stopped && manager.getSessionId() === origin &&
     caller.agent.kind === "main" && caller.hasUI && caller.sessionManager.getSessionId() === origin;
-  const undecorate = ui.composer?.addDecorator((text: string) => {
-    if (!alive()) return [];
-    return Array.from(deck.mentions(text), ({ from, to }) => ({ from, to, s: "mono mark strong accent" }));
-  });
+  const active = (caller = ctx) => main && visible && alive(caller);
+  let branch = manager.getBranch(), head = checkpoint(branch);
+  let cached: Deck | undefined;
+  const deck = () => cached ??= new Deck(branch);
 
   function sync() {
-    const branch = manager.getBranch();
-    const next = checkpoint(branch);
-    if (next === head) return;
-    deck = new Deck(branch);
-    head = next;
-    revision++;
+    const next = manager.getBranch();
+    const latest = checkpoint(next, branch.at(-1)?.id, head);
+    branch = next;
+    if (latest === head) return;
+    head = latest;
+    cached = undefined;
   }
 
   function record(change: Change) {
     pi.appendEntry(entryType, change);
-    deck.apply(change);
-    head = checkpoint(manager.getBranch());
-    revision++;
+    sync();
   }
 
-  function view(reading?: Source): PanelView {
-    const brief = deck.snapshot;
-    const topics = deck.topics;
-    const current = new Set(topics.map(topic => topic.id));
-    return {
-      status, enabled: deck.enabled, goal: deck.goal ?? brief?.goal ?? "", pinned: !!deck.goal,
-      takeaway: brief?.takeaway ?? "", changed: brief?.changed ?? "", open: brief?.open ?? "",
-      updatedAt: brief?.updatedAt ?? "", fresh: deck.fresh,
-      topics, items: deck.items.filter(item => !current.has(item.id)),
-      sources: deck.sources.map(({ key, kind, title, at }) => ({ key, kind, title, at })),
-      reading, kept, origin, undo: deck.hidden.at(-1)?.title, library,
-    };
-  }
-
-  function paint() {
-    if (stopped) return;
-    if (!alive() || !showWidget(deck)) ui.setWidget("overview", undefined);
-    else {
-      const widget = { status, enabled: deck.enabled, title: deck.goal ?? deck.snapshot?.goal ?? "" };
-      ui.setWidget("overview", () => () => services.render(widget, () => void open()), { placement: "aboveEditor" });
-    }
-    if (reader && alive()) reader.update(view());
-  }
-
-  const work = schedule(ctx, async signal => {
-    const captured = attempted;
-    const current = () => !signal.aborted && alive() && !running && ctx.isIdle() && deck.enabled &&
-      captured === revision && head === checkpoint(manager.getBranch());
-    if (!current()) return;
-    const input = deck.input();
-    const through = input.sources.at(-1)!.key;
-    let summary;
-    try {
-      summary = await services.curate(ctx, input, signal);
-    } catch (error) {
-      if (current()) throw error;
-      return;
-    }
-    if (current()) record({ type: "snapshot", value: { ...summary, through, updatedAt: new Date().toISOString() } });
-  }, next => {
-    status = next;
-    paint();
+  const undecorate = ui.composer?.addDecorator((text: string) => {
+    if (!active() || !text.includes("[@")) return [];
+    return Array.from(deck().mentions(text), ({ from, to }) => ({ from, to, s: "mono mark strong accent" }));
   });
 
-  function cancel() {
-    if (status === "updating") attempted = undefined;
-    work.cancel();
-  }
+  let kept: Kept[] = [], launching = false, editing: AbortController | undefined;
+  const saved = (item: Idea) => kept.find(k => k.id === item.id && k.origin === (isKept(item) ? item.origin : origin));
+  const compact: Widget = { expanded: false, page: "home", points: [], reading: false, saved: false, launching: false };
+  let widget = compact;
 
-  function refresh(force = false) {
-    const prior = status;
-    const last = deck.sources.at(-1);
-    if (!alive() || !deck.enabled || running || !ctx.isIdle() || !last || last.kind === "user") cancel();
-    else if (force || (!deck.fresh && attempted !== revision)) {
-      attempted = revision;
-      work.request();
-    }
-    if (status === prior) paint();
+  function paint(next = widget) {
+    const shown = widget = {
+      ...next, launching, saved: !!next.selected && !!saved(next.selected), undo: cached?.hidden.at(-1)?.title,
+    };
+    if (!active() || (!shown.expanded && head === undefined)) return ui.setWidget(widgetKey, undefined);
+    const renderedAt = head;
+    const dispatch: Act = (action, item) => {
+      if (shown !== widget || !active()) return;
+      try {
+        sync();
+        if (renderedAt !== head && action !== "toggle") return refresh();
+        editing?.abort();
+        act(action, item ?? shown.selected);
+      } catch {
+        ui.notify("Could not apply that Circle back action.", "error");
+      }
+    };
+    ui.setWidget(widgetKey, () => () => services.render(shown, dispatch), { placement: "aboveEditor" });
   }
 
   function close() {
-    opening++;
     editing?.abort();
-    const pane = reader;
-    reader = undefined;
     kept = [];
-    pane?.close();
+    paint(compact);
   }
 
-  async function open(saved = false) {
-    if (!alive()) return;
-    const attempt = ++opening;
+  function show(page: "home" | "search" | "kept", query?: string, previous?: Widget) {
+    if (!widget.expanded || page === "kept") kept = services.store.list();
+    const index = deck();
+    const points: Point[] = page === "search" ? index.search(query!) : page === "home" ? home(index) :
+      kept.map(item => ({ ...item, items: [], kind: "note", at: "" }));
+    const group = previous?.group && points.find(point => point.items.length &&
+      (query ? sameRow(point, previous.group) : same(point, previous.group)));
+    const first = group ?? points[0];
+    const retained = selection(points, group, previous?.selected);
+    paint({
+      expanded: true, page: group ? "items" : page, points, group, query,
+      selected: retained ?? first?.lead ?? first, reading: !!retained && !!previous?.reading, saved: false, launching,
+    });
+  }
+
+  function refresh() {
+    if (!widget.expanded) return paint();
+    show(widget.query ? "search" : widget.page === "kept" ? "kept" : "home", widget.query, widget);
+  }
+
+  async function search() {
+    const request = editing = new AbortController();
     try {
+      const query = await ui.input("Circle back · phrase or #number", widget.query, { signal: request.signal });
+      if (request.signal.aborted || !active() || !query?.trim()) return;
       sync();
-      library = saved;
-      kept = services.store.list();
-      if (!saved) {
-        if (!deck.enabled) record({ type: "enable", enabled: true });
-        refresh();
-      }
-      if (!reader) {
-        const pane: Panel = services.panel(action => {
-          if (reader === pane && alive()) act(action);
-        }, () => {
-          if (reader !== pane) return;
-          reader = undefined;
-          kept = [];
-        });
-        reader = pane;
-      }
-      await reader.open(view());
+      show("search", query.trim());
     } catch {
-      if (attempt !== opening || !alive()) return;
-      close();
-      ui.notify("Could not open Overview. Check Tern for an existing pane before retrying.", "error");
-    }
-  }
-
-  function pause() {
-    if (deck.enabled) record({ type: "enable", enabled: false });
-    refresh();
-  }
-
-  function undo() {
-    if (!deck.hidden.length) return ui.notify("Nothing hidden to restore.", "info");
-    record({ type: "undo" });
-    refresh();
-  }
-
-  async function goal(value?: string) {
-    editing?.abort();
-    const request = new AbortController();
-    editing = request;
-    try {
-      value ??= await ui.input("Overview goal · leave blank to infer from the chat", deck.goal ?? deck.snapshot?.goal,
-        { signal: request.signal });
-      if (value === undefined || request.signal.aborted || !alive()) return;
-      const next = value.trim() || undefined;
-      if (next && next.length > 2000) return ui.notify("Use up to 2,000 characters for the goal. Goal unchanged.", "warning");
-      sync();
-      if (next === deck.goal) return;
-      record({ type: "goal", goal: next });
-      refresh();
-    } catch {
-      if (!request.signal.aborted && alive()) ui.notify("Could not update the Overview goal.", "error");
+      if (!request.signal.aborted && active()) ui.notify("Could not search this chat.", "error");
     } finally {
       if (editing === request) editing = undefined;
     }
   }
 
-  // Import just the selected original. A title already hidden here stays hidden.
+  // Old libraries can contain the same small ID in several different chats.
+  // Reusing a keep here must resolve to its own import, never another original.
   function localize(item: Idea) {
-    if (!("origin" in item)) return item;
-    const { title, why, body } = item;
-    const existing = deck.items.find(i => i.title === title && i.why === why && i.body === body);
-    if (existing) return existing;
-    const name = titleKey(title);
-    if (deck.items.some(i => titleKey(i.title) === name) || deck.hidden.some(i => titleKey(i.title) === name)) {
-      ui.notify("That title is already used or hidden here. Open it in a new chat instead.", "warning");
+    if (!isKept(item)) return item;
+    const id = item.origin === origin ? item.id : 2 ** 48 + createHash("sha256")
+      .update(`${origin}:${item.origin}:${item.id}`).digest().readUIntBE(0, 6);
+    const existing = deck().find(id);
+    if (existing && existing.title === item.title && existing.body === item.body) return existing;
+    if (existing || item.origin === origin || deck().hidden.some(hidden => hidden.id === id)) {
+      ui.notify("That original is hidden or no longer here. Restore it or open a new chat instead.", "info");
       return;
     }
-    const copy = { id: deck.nextId, title, why, body };
-    record({ type: "import", item: copy });
-    refresh();
-    return copy;
+    record({ type: "import", item: { ...original(item), id } });
+    return deck().find(id);
   }
 
   function cite(item: Idea, side: boolean) {
     const draft = ui.getEditorText();
-    const isSide = /^(?:\?|\/btw)(?:\s|$)/.test(draft.trimStart());
-    if (!isSide && /^\s*[/!$]/.test(draft)) {
-      return ui.notify("Finish the command before inserting a reference.", "info");
-    }
+    const isSide = sideQuestion.test(draft);
+    if (!isSide && command.test(draft)) return ui.notify("Finish the command before inserting a reference.", "info");
     if (side && draft.trim() && !isSide) {
       return ui.notify("Your draft is intact. Finish it first or prefix it with ? to ask aside.", "info");
     }
@@ -243,69 +205,81 @@ function start(pi: ExtensionAPI, ctx: ExtensionContext, services: Services, scre
     if (!local) return;
     const prefix = side && !isSide ? "? " : draft && !/\s$/.test(draft) ? " " : "";
     ui.pasteToEditor(`${prefix}${reference(local)} `);
+    close();
   }
 
   async function launch(item: Idea) {
     if (launching) return;
     launching = true;
-    const source = reader;
+    paint();
     try {
-      await services.openIdea(item, ctx.cwd);
+      await services.openIdea(original(item), ctx.cwd);
     } catch {
-      if (alive() && reader === source) ui.notify("Could not confirm a new chat. Check Tern before retrying.", "error");
+      if (active()) ui.notify("Could not confirm a new chat. Check Tern before retrying.", "error");
     } finally {
       launching = false;
+      if (active()) paint();
     }
   }
 
-  function act(action: Action) {
-    try {
-      sync();
-      switch (action.type) {
-        case "pause": return pause();
-        case "retry":
-          if (!deck.enabled) record({ type: "enable", enabled: true });
-          return refresh(true);
-        case "goal": return void goal();
-        case "undo": return undo();
-        case "source": {
-          const source = deck.sources.find(s => s.key === action.key);
-          if (source) reader?.update(view(source));
-          return;
-        }
-      }
-      if (action.id === undefined) return;
-      const item = action.origin === undefined ? deck.find(action.id)
-        : kept.find(k => k.origin === action.origin && k.id === action.id);
-      if (!item) return;
-      switch (action.type) {
-        case "reference": case "ask": return cite(item, action.type === "ask");
-        case "launch": return void launch(item);
-        case "hide":
-          if (action.origin !== undefined) return;
-          record({ type: "hide", id: item.id });
-          return refresh();
-        case "keep": {
-          const saved = kept.find(k => k.origin === (action.origin ?? origin) && k.id === item.id);
-          if (saved) services.store.remove(saved);
-          else services.store.save({ ...item, origin });
-          kept = services.store.list();
-          reader?.update(view());
-        }
-      }
-    } catch {
-      ui.notify("Could not apply that Overview action.", "error");
-    }
+  function undo() {
+    if (!deck().hidden.length) return ui.notify("Nothing hidden to restore.", "info");
+    record({ type: "undo" });
+    refresh();
   }
+
+  const act: Act = (action, target) => {
+    switch (action) {
+      case "toggle": return widget.expanded ? close() : show("home");
+      case "kept": return show("kept");
+      case "search": return void search();
+      case "undo": return undo();
+      case "back": {
+        if (widget.reading) return paint({ ...widget, reading: false });
+        if (!widget.group) return show("home");
+        return paint({ ...widget, page: widget.query ? "search" : "home", group: undefined,
+          selected: widget.group.lead ?? widget.group });
+      }
+      case "items": {
+        const group = widget.points.find(point => sameRow(point, target));
+        if (group?.items.length) paint({ ...widget, page: "items", group, selected: group.lead ?? group, reading: false });
+        return;
+      }
+    }
+    const selected = selection(widget.points, widget.group, target);
+    if (!selected) return;
+    if (action === "select" || action === "read") {
+      const reading = action === "read" && (!widget.reading || !same(selected, widget.selected));
+      return paint({ ...widget, selected, reading });
+    }
+    const item = isKept(selected) ? selected : deck().find(selected.id);
+    if (!item) return;
+    switch (action) {
+      case "reference": case "ask": return cite(item, action === "ask");
+      case "launch": return void launch(item);
+      case "hide":
+        if (isKept(item)) return;
+        record({ type: "hide", id: item.id });
+        return refresh();
+      case "keep": {
+        const existing = saved(item);
+        if (existing) services.store.remove(existing);
+        else services.store.save({ ...original(item), origin });
+        if (widget.page === "kept") return show("kept");
+        kept = services.store.list();
+        return paint();
+      }
+    }
+  };
 
   function visibility() {
-    if (!alive()) close();
-    else sync();
+    if (!active()) return close();
+    sync();
     refresh();
   }
   const unsubscribe = screen.onEvent?.(event => {
     if (event.ev !== "visible" && event.ev !== "resize") return;
-    const next = screen.visible!.peek();
+    const next = screen.visible?.peek() ?? true;
     if (visible === next) return;
     visible = next;
     visibility();
@@ -314,75 +288,53 @@ function start(pi: ExtensionAPI, ctx: ExtensionContext, services: Services, scre
   try {
     const seed = services.takeIdea(origin);
     if (seed) {
-      record({ type: "import", item: seed });
-      ui.pasteToEditor(`${reference(seed)} `);
+      record({ type: "import", item: original(seed) });
+      if (!ui.getEditorText().trim()) ui.pasteToEditor(`${reference(seed)} `);
+      else ui.notify("The new original is in Circle back. Your draft is intact.", "info");
     }
   } catch {
-    ui.notify("Could not load the private Overview draft.", "error");
+    ui.notify("Could not load the private Circle back draft.", "error");
   }
-  // Restoring a chat or opening its saved library alone must not dispatch its history.
   paint();
 
   return {
-    alive,
-    context(text) {
+    alive, active,
+    context(text: string) {
       if (!text.includes("[@")) return;
       sync();
-      return deck.context(text);
+      const context = deck().context(text);
+      if (context && !text.includes(context)) return context;
     },
     view(active: boolean) { main = active; visibility(); },
-    begin() { running = true; cancel(); },
     settle() {
-      running = false;
-      if (!alive()) return;
+      if (!active()) return;
       sync();
       refresh();
     },
     stop() {
       stopped = true;
-      cancel();
-      close();
+      editing?.abort();
       unsubscribe?.();
       undecorate?.();
-      ui.setWidget("overview", undefined);
+      ui.setWidget(widgetKey, undefined);
     },
-    async command(args: string) {
-      if (!args || args === "kept") return open(!!args);
-      if (args === "goal" || /^goal\s/.test(args)) return goal(args.slice(4).trim() || undefined);
+    command(args: string) {
       try {
+        editing?.abort();
         sync();
-        if (args === "off") { close(); return pause(); }
+        if (!args) return act("toggle");
+        if (args === "kept") return show("kept");
         if (args === "undo") return undo();
-        const item = /^\d+$/.test(args) && deck.find(Number(args));
-        if (item) return cite(item, false);
-        ui.notify("Use /overview [number | kept | undo | goal [text] | off].", "warning");
+        show("search", args);
       } catch {
-        ui.notify("Could not apply that Overview command.", "error");
+        ui.notify("Could not apply that Circle back command.", "error");
       }
     },
-    lookup(request: Lookup) {
+    lookup(query: string) {
       sync();
-      return deck.lookup(request, status);
+      return deck().lookup(query);
     },
   };
-}
-
-// OMP may include its own intent label (i). Never forward metadata to the deck.
-function parseLookup(request: { query: string; i?: string }): Lookup {
-  if (request && typeof request === "object" && !Array.isArray(request) &&
-      Object.keys(request).every(key => key === "query" || key === "i") &&
-      (request.i === undefined || typeof request.i === "string") && typeof request.query === "string") {
-    const query = request.query.trim();
-    if (query === "index") return {};
-    const number = /^#?(\d+)$/.exec(query);
-    if (number) {
-      const id = Number(number[1]);
-      if (Number.isSafeInteger(id) && id > 0) return { id };
-    } else if (query && !query.startsWith("#") && Number.isNaN(Number(query))) {
-      return { query };
-    }
-  }
-  throw new Error("Overview is read-only. Supply only query: 'index', a positive item number as a string, or a search phrase.");
 }
 
 export function install(pi: ExtensionAPI, services: Services) {
@@ -398,7 +350,7 @@ export function install(pi: ExtensionAPI, services: Services) {
     reset(ctx);
     if (!session) {
       const tools = pi.getActiveTools();
-      if (tools.includes("overview")) await pi.setActiveTools(tools.filter(name => name !== "overview"));
+      if (tools.includes("circle_back")) await pi.setActiveTools(tools.filter(name => name !== "circle_back"));
     }
   });
   pi.on("session_switch", (_, ctx) => reset(ctx));
@@ -407,31 +359,32 @@ export function install(pi: ExtensionAPI, services: Services) {
   pi.on("session_clear", (_, ctx) => reset(ctx));
   pi.on("session_shutdown", () => { session?.stop(); session = undefined; });
   pi.on("agent_view_changed", event => session?.view(!event.agentId));
-  pi.on("agent_start", () => session?.begin());
-  pi.on("agent_end", event => event.willContinue ? session?.begin() : session?.settle());
+  pi.on("agent_end", event => { if (!event.willContinue) session?.settle(); });
   pi.on("input", (event, ctx) => {
-    if (event.source !== "interactive" || !session?.alive(ctx)) return;
-    // Side questions and live steering can bypass before_agent_start. Never rewrite shell or other slash commands.
-    if (!/^(?:\?|\/btw)\s/.test(event.text) && (ctx.isIdle() || /^\s*[/!$]/.test(event.text))) return;
+    if (event.source !== "interactive" || !session?.active(ctx)) return;
+    // Side questions and live steering can bypass before_agent_start.
+    if (!sideQuestion.test(event.text) && (ctx.isIdle() || command.test(event.text))) return;
     const context = session.context(event.text);
     if (context) return { text: `${event.text}\n\n${context}` };
   });
   pi.on("before_agent_start", (event, ctx) => {
     if (event.reason !== "prompt" || !session?.alive(ctx)) return;
     const context = session.context(event.prompt);
-    if (context && !event.prompt.includes(context)) {
-      return { message: { customType: entryType + ".reference", content: context, display: false } };
-    }
+    if (context) return { message: { customType: entryType + ".reference", content: context, display: false } };
   });
-  pi.registerCommand("overview", {
-    description: "Open this chat’s living overview: /overview [number | kept | undo | goal [text] | off]",
+  pi.registerCommand("circle", {
+    description: "Circle back to originals in this chat: /circle [phrase | #number | kept | undo]",
     handler: async (args, ctx) => {
-      if (session?.alive(ctx)) await session.command(args.trim());
-      else ctx.ui.notify("Overview needs the main chat in native Tern.", "info");
+      if (session?.active(ctx)) session.command(args.trim());
+      else if (ctx.hasUI && ctx.agent.kind === "main") ctx.ui.notify("Circle back needs the main chat in native Tern.", "info");
     },
   });
   return (request: { query: string; i?: string }, ctx: ExtensionContext) => {
-    if (!session?.alive(ctx)) throw new Error("Overview is available in the main native Tern chat only.");
-    return session.lookup(parseLookup(request));
+    if (!session?.alive(ctx)) throw new Error("Circle back is available in the main native Tern chat only.");
+    if (!request || typeof request.query !== "string" || !request.query.trim() ||
+        (request.i !== undefined && typeof request.i !== "string") || Object.keys(request).some(k => k !== "query" && k !== "i")) {
+      throw new Error("Circle back is read-only. Supply only a non-empty query.");
+    }
+    return session.lookup(request.query.trim());
   };
 }

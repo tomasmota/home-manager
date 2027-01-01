@@ -22,6 +22,8 @@ export type Command = {
   unsetVars?: string[];
   clearEnv?: boolean;
   stdin?: string;
+  // A subshell exported and checked a fresh destination before this call.
+  freshKubeconfig?: boolean;
   // An explicit selector for reporting reads and unknown operations only.
   targetHint?: string;
   // Index in args -> enforced shell pattern for a single quoted scalar,

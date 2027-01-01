@@ -28,11 +28,15 @@ function gcloudOptions(args: string[]): ParsedArgs {
   const index = /^(alpha|beta|preview)$/.test(opts.pos[0]) ? 1 : 0;
   const service = opts.pos[index];
   const resource = opts.pos[index + 1];
+  const troubleshoot = service === "policy-intelligence" && resource === "troubleshoot-policy" && opts.pos[index + 2] === "iam";
   const extra = service === "container" && (resource === "clusters" || resource === "node-pools") ? gkeArguments :
     service === "certificate-manager" && resource === "maps" && opts.pos[index + 2] === "entries" ? ["--map"] :
     service === "iam" && resource === "roles" && opts.pos[index + 2] === "create" ? roleValues :
-    service === "policy-troubleshoot" && resource === "iam" ? iamCheckValues : undefined;
-  return extra && args.some(arg => extra.includes(arg)) ? parseArgs(args, `${GCLOUD_VALUES} ${extra.join(" ")}`) : opts;
+    troubleshoot || (service === "policy-troubleshoot" && resource === "iam") ? iamCheckValues : undefined;
+  const parsed = extra && args.some(arg => extra.includes(arg)) ? parseArgs(args, `${GCLOUD_VALUES} ${extra.join(" ")}`) : opts;
+  // Both CLI spellings use the same permission-check arguments.
+  if (troubleshoot) parsed.pos.splice(index, 2, "policy-troubleshoot");
+  return parsed;
 }
 
 // gsutil global flags have different meanings after the command, e.g. -d (debug vs. prune).
@@ -108,7 +112,8 @@ function directFlags(cmd: Command, opts: ParsedArgs, values: string[], switches:
     if (!arg.startsWith("-")) continue;
     const eq = arg.indexOf("=");
     const name = eq === -1 ? arg : arg.slice(0, eq);
-    if (name === "--" || seen.has(name) || (eq !== -1 && switches.includes(name))) return false;
+    if (name === "--" || seen.has(name)) return false;
+    if (eq !== -1 && switches.includes(name) && !/^--(?:no-)?user-output-enabled=(?:true|false)$/.test(arg)) return false;
     seen.add(name);
   }
   return true;
@@ -136,7 +141,8 @@ function cloudRead(cmd: Command, opts: ParsedArgs): Intent | undefined {
   const [, resource, arg, operation] = opts.pos;
   const iam = resource === "iam";
   const config = resource === "get-server-config";
-  const values = iam ? iamCheckValues : config ? [...locations, "--filter", "--limit", "--sort-by"] : locations;
+  const values = iam ? iamCheckValues : config ? [...locations, "--filter", "--limit", "--sort-by"] :
+    resource === "node-pools" ? [...locations, "--cluster"] : locations;
   const operand = iam ? arg : operation;
   if (opts.pos.length === (iam ? 3 : config ? 2 : 4) && (config || (operand && !/^[-@]/.test(operand))) &&
       (!iam || (opts.has("--permission") && opts.has("--principal-email"))) &&
@@ -145,6 +151,10 @@ function cloudRead(cmd: Command, opts: ParsedArgs): Intent | undefined {
 }
 
 const gkeName = /^[a-z](?:[a-z0-9-]*[a-z0-9])?$/;
+function playgroundProject(project?: string): project is string {
+  return !!project && gkeName.test(project) && environment(project) === "safe" && /(?:^|-)playground\d*(?:-|$)/.test(project);
+}
+
 const gkeTargetValues = ["--project", ...locations, "--format", "--verbosity"];
 const gkeSwitches = ["--quiet", "-q", "--async"];
 
@@ -201,6 +211,16 @@ const gkeChangeSwitches = [...gkeSwitches, "--enable-autoscaling", "--no-enable-
   "--enable-network-policy", "--enable-shielded-nodes", "--enable-cost-allocation", "--enable-ip-alias",
   "--enable-surge-upgrade", "--internal-ip", "--dns-endpoint"];
 
+function isolatedCredentials(cmd: Command, opts: ParsedArgs, project?: string): boolean {
+  const file = cmd.env.KUBECONFIG;
+  if (!cmd.freshKubeconfig || !file || !playgroundProject(project) || !gkeLocation(opts)) return false;
+  // gcloud writes the first file in a path list, not the path tested by Bash.
+  if (file.includes(":") || file.split("/").includes("..") || /(?:^|\/)\.kube\/config$/.test(file) ||
+      !/\/[\w.-]+$/.test(file) || cmd.runtime.env.KUBECONFIG?.split(":").includes(file)) return false;
+  if (opts.has("--billing-project") && opts.last("--billing-project") !== project) return false;
+  return directFlags(cmd, opts, [...gkeTargetValues, "--billing-project"], ["--quiet", "-q", "--dns-endpoint", "--internal-ip"]);
+}
+
 // A default project alone cannot discount a protected cluster name, a second
 // project, or a resource URI. Keep visible denials even when the shape is unclear.
 function narrowGke(cmd: Command, opts: ParsedArgs, intent: Intent, verb: string, operands: string[]) {
@@ -217,13 +237,17 @@ function narrowGke(cmd: Command, opts: ParsedArgs, intent: Intent, verb: string,
   for (const name of names) {
     if (protectedName(name) && !intent.targets?.includes(name)) (intent.targets ??= []).push(name);
   }
+  const credentials = !pools && verb === "get-credentials" && isolatedCredentials(cmd, opts, project);
   if (opts.pos[2] !== verb || operands.length !== 1 || !gkeName.test(operands[0]) || !cluster || !gkeName.test(cluster) ||
       opts.has(pools ? "--node-pool" : "--cluster") || (opts.has(...locations) && !location) ||
       (verb !== "create" && opts.has("--cluster-version")) ||
       (project !== undefined && (!gkeName.test(project) || opts.has("--configuration"))) ||
       (opts.has("--node-pool") && !gkeName.test(opts.last("--node-pool")!)) ||
-      gkeOverride(cmd) || !directFlags(cmd, opts, gkeChangeValues, gkeChangeSwitches, ...permissionCheck ? [napConfig] : [])) {
+      gkeOverride(cmd) || (!credentials && !directFlags(cmd, opts, gkeChangeValues, gkeChangeSwitches, ...permissionCheck ? [napConfig] : []))) {
     (intent.targets ??= []).push("");
+  } else if (credentials && intent.targets?.length === 1 && intent.targets[0] === project) {
+    intent.risk = "change";
+    intent.reason = "writes a new, isolated Kubernetes configuration";
   } else if (/^(?:update|resize|add-labels|remove-labels|delete)$/.test(verb) || (pools && verb === "create")) {
     markAi(cmd, intent, project, location, cluster);
   }
@@ -252,6 +276,21 @@ function routineCloud(opts: ParsedArgs): boolean {
 const regionalCompute = /^(?:forwarding-rules|ssl-policies|target-https?-proxies|url-maps)$/;
 const globalSwitches = [...readSwitches, "--global"];
 const listValues = [...readValues, "--filter", "--sort-by", "--limit", "--page-size"];
+
+// Playground inventory needn't wait for a reviewer each time gcloud adds a
+// collection. Accept only literal paths, ordinary read flags and the exact
+// list/describe arity. A mutation followed by a resource named "list" isn't one.
+function playgroundInventory(cmd: Command, opts: ParsedArgs, index: number): boolean {
+  if (!playgroundProject(opts.last("--project")) || opts.has("--configuration")) return false;
+  const words = opts.pos;
+  const list = /^list(?:-[a-z0-9-]+)?$/.test(words.at(-1)!);
+  const end = words.length - (list ? 1 : 2);
+  if (end < index || (!list && (words[end] !== "describe" || !/^[\w.-]+$/.test(words[end + 1])))) return false;
+  for (let i = 0; i < end; i++) {
+    if (!/^[a-z][a-z0-9-]*$/.test(words[i]) || CHANGES.has(words[i].split("-", 1)[0])) return false;
+  }
+  return directFlags(cmd, opts, [...(list ? listValues : readValues), ...locations], globalSwitches);
+}
 
 function resourceLookup(cmd: Command, opts: ParsedArgs): boolean {
   const [service, resource, sub] = opts.pos;
@@ -425,10 +464,13 @@ export function cloud(cmd: Command): Intent | undefined {
   if (opts.has("--help") || (!gsutil && opts.has("-h")) || /^(help|version|info|topic)$/.test(service)) return;
   if (!service && opts.has("--version", "-v")) return;
   if (!gsutil && service === "container") {
-    if (sub === "get-server-config" || (sub === "operations" && words[2] === "wait")) return cloudRead(cmd, opts);
+    if (sub === "get-server-config" || (sub === "operations" && words[2] === "wait") ||
+        ((sub === "clusters" || sub === "node-pools") && words[2] === "get-upgrade-info")) return cloudRead(cmd, opts);
     if (sub === "clusters" && words[2] === "upgrade") return clusterUpgrade(cmd, opts);
   }
   if (!gsutil && service === "policy-troubleshoot" && sub === "iam") return cloudRead(cmd, opts);
+  if (!gsutil && service === "resource-manager" && sub === "liens" && words[2] === "list" &&
+      words.length === 3 && directFlags(cmd, opts, listValues, readSwitches)) return;
   const groups = gsutil ? GSUTIL_GROUPS : GROUPS;
   let index = gsutil ? 0 : 1;
   while (groups.has(words[index])) index++;
@@ -451,7 +493,9 @@ export function cloud(cmd: Command): Intent | undefined {
   }
   if (!CHANGES.has(verb)) {
     if (!gsutil && resourceLookup(cmd, opts)) return;
-    return { risk: "ask", rule: "unknown-operation", reason: "unrecognized cloud operation", lookupCandidate: lookupCandidate(opts, index) };
+    const lookup = lookupCandidate(opts, index);
+    if (!gsutil && lookup && playgroundInventory(cmd, opts, index)) return;
+    return { risk: "ask", rule: "unknown-operation", reason: "unrecognized cloud operation", lookupCandidate: lookup };
   }
   let intent: Intent | undefined;
   if (gsutil || service === "storage") {

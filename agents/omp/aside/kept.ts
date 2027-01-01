@@ -3,16 +3,18 @@ import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, 
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Kept } from "./model.ts";
+import { redactIdea } from "./sources.ts";
 
 const SESSION = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 // Only the explicitly kept idea crosses the session boundary, never surrounding chat state.
-function record({ origin, id, title, why, body }: Kept): Kept {
+function record(item: Kept): Kept {
+  const { origin, id, title, why, body } = item;
   if (typeof origin !== "string" || !SESSION.test(origin) || !Number.isSafeInteger(id) || id < 1 ||
       typeof title !== "string" || typeof why !== "string" || typeof body !== "string") {
     throw new TypeError("Invalid kept idea");
   }
-  return { origin, id, title, why, body };
+  return { origin, ...redactIdea(item) };
 }
 
 function filename(item: Kept): string {

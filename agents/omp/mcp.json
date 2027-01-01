@@ -25,6 +25,11 @@
       "command": "node",
       "args": ["/Users/tomas/.omp/agent/google-developer-knowledge.mjs"],
       "timeout": 60000
+    },
+    "wiz": {
+      "type": "http",
+      "url": "https://mcp.app.wiz.io/?toolset=core",
+      "oauth": { "scope": "read:all" }
     }
   }
 }

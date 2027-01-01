@@ -23,6 +23,13 @@ export type View = Data & {
   loading: boolean;
   stale: boolean;
 };
+
+export function* displayLinks({ ticket, mrs }: Data) {
+  if (ticket) yield ticket;
+  for (const mr of mrs) if (mr.state !== "merged") yield mr;
+  for (const mr of mrs) if (mr.state === "merged") yield mr;
+}
+
 export type Action =
   | { type: "toggle" | "refresh" | "edit" | "draft" | "unpin-ticket" }
   | { type: "unpin-mr"; url: string };

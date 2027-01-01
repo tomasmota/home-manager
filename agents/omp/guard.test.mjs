@@ -509,6 +509,38 @@ function rolloutHost(...answers) {
   return { ...h, live, output, io, prompts };
 }
 
+test("playground validation batches bypass both reviewer and approval UI for main and workers", async () => {
+  const project = "example-playground-platform";
+  const setup = `export KUBECONFIG="$sandbox/client.kubeconfig"; ctx=gke_${project}_us-central1_playground`;
+  const client = 'k=(kubectl --context="$ctx" --request-timeout=12s)';
+  const k = '"${k[@]}"';
+  const iam = `gcloud policy-intelligence troubleshoot-policy iam //cloudresourcemanager.googleapis.com/projects/${project} --project=${project}`;
+  const cases = [
+    `set -euo pipefail; (${setup}; ${client}; ${k} auth can-i patch pods; ${k} -n apps logs api | grep ready)`,
+    `set -euo pipefail; (${setup}; ${client}; files=(); for f in a b; do files+=(-f "$sandbox/$f.yml"); done; ${k} apply --dry-run=server "\${files[@]}" -o name)`,
+    `set -euo pipefail; (${setup}; ${client}; ${k} annotate storageclass example=false --all --overwrite --dry-run=server -o name | awk 'END {print NR}')`,
+    `${iam} --principal-email=viewer@example.invalid --permission=container.clusters.connect --no-user-output-enabled=false --quiet 2>&1 | sed -E 's#@.*#...#g' | head -15`,
+    `access() { ${iam} --principal-email="$1" --permission="\${2:-container.clusters.connect}" --format=json; }; access viewer@example.invalid`,
+    ...["", `--billing-project ${project}`].map(billing =>
+      `set -euo pipefail; (umask 077; export KUBECONFIG="$sandbox/client.kubeconfig"; test ! -e "$KUBECONFIG"; ctx=gke_${project}_us-central1_playground;
+       gcloud --project ${project} ${billing} container clusters get-credentials playground --region us-central1 --dns-endpoint;
+       kubectl --context="$ctx" config get-contexts; ${client}; ${k} config view --minify -o json | jq .clusters; ${k} get ns)`),
+  ];
+  for (const kind of ["main", "sub"]) {
+    const h = host({ kind });
+    for (const command of cases) {
+      assert.equal(await h.call({ command }), undefined, command);
+      assert.equal(await h.call({ language: "js", code: `await sh(${JSON.stringify(command)})` }, "eval"), undefined, command);
+    }
+    assert.equal(h.reviews.length, 0);
+    for (const row of h.decisions) {
+      assert.deepEqual([row.via, row.outcome, row.prompts], ["policy", "allow", []]);
+      assert.equal(row.environment, "playground");
+    }
+    assert.equal(h.decisions.at(-1).classification, "change");
+  }
+});
+
 test("main and workers can do the playground upgrade without review, not protected or mixed upgrades", async () => {
   for (const kind of ["main", "sub"]) {
     const h = host({ kind, io: { cluster: async () => undefined }, reviewer: async () => routine });
