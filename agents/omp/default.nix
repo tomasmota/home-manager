@@ -176,14 +176,6 @@
         "~/.agents/team-skills"
       ];
     };
-
-    # `/fast` on by default: request the priority service tier for every model
-    # family, so fresh sessions start in fast mode rather than toggling it.
-    tier = {
-      openai = "priority";
-      anthropic = "priority";
-      google = "priority";
-    };
   };
 
   # Starting values only: fill keys missing from the live file.
